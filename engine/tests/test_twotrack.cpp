@@ -62,7 +62,7 @@ int main() {
             const bool inv = i > n / 3 && i < 2 * n / 3;                        // the pad goes anti-phase only in the middle third
             x.L[i] = centre[i] + pad[i] + wideL[i]; x.R[i] = centre[i] + (inv ? -0.95f : 1.f) * pad[i] + wideR[i];
         }
-        MonoSettings ms; MonoResult r; auto y = monoRepair(x, sr, ms, &r);
+        MonoSettings ms; ms.guard.mode = GuardMode::Off; MonoResult r; auto y = monoRepair(x, sr, ms, &r);
         auto msum = [](const Stereo& s, size_t a, size_t b) { std::vector<float> m(b - a); for (size_t i = a; i < b; ++i) m[i - a] = s.L[i] + s.R[i]; return m; };
         const size_t a = n / 3 + sr / 2, b = 2 * n / 3 - sr / 4;
         const double padBefore = bandEnergy(msum(x, a, b), 250, 600, sr), padAfter = bandEnergy(msum(y, a, b), 250, 600, sr);
@@ -79,6 +79,33 @@ int main() {
         double side = 0, sideX = 0; std::vector<float> sY(n), sX(n); for (size_t i = 0; i < n; ++i) { sY[i] = yf.L[i] - yf.R[i]; sX[i] = x.L[i] - x.R[i]; }
         side = bandEnergy(sY, 60, 140, sr); sideX = bandEnergy(sX, 60, 140, sr) + 1e-12;
         check(side <= sideX + 1e-9, "mono: low fold never adds side below the fold frequency");
+    }
+    // ---- peak guard: trim keeps the processed waveform, envelope keeps loudness; neither peaks above the input
+    {
+        const size_t n = (size_t)(2.0 * sr); Stereo x(n), y(n);
+        for (size_t i = 0; i < n; ++i) { const float v = (float)(0.5 * std::sin(2 * M_PI * 100.0 * i / sr)); x.L[i] = x.R[i] = v; y.L[i] = y.R[i] = 1.04f * v; }
+        GuardSettings tr; tr.mode = GuardMode::Trim; GuardStats st; auto t = peakGuard(x, y, sr, tr, &st);
+        check(t.peak() <= x.peak() + 1e-6 && st.used == GuardMode::Trim && std::abs(t.L[1000] / y.L[1000] - x.peak() / y.peak()) < 1e-4, "guard: trim is one static gain down to the input's peak");
+        Stereo z = x; const size_t sp = n / 2 + sr / 400; z.L[sp] += 0.4f; z.R[sp] += 0.4f;   // one spike (a big over -> Auto picks the local guard)
+        GuardStats se; auto e = peakGuard(x, z, sr, {}, &se);
+        double far = 0; for (size_t i = 0; i < n / 4; ++i) far = std::max(far, (double)std::abs(e.L[i] - z.L[i]));
+        std::printf("    guard: %d used, %.1f ms, far %.3g, peak %.3f\n", (int)se.used, se.guardedMs, far, e.peak());
+        check(e.peak() <= x.peak() + 1e-6 && se.used == GuardMode::Envelope && far == 0 && se.guardedMs < 25, "guard: auto uses the local guard for a big over; untouched away from it");
+    }
+    // ---- processor phase check: a delay is not a phase change, an EQ is, a linked limiter is not
+    {
+        const size_t n = (size_t)(6.0 * sr); Stereo x(n);
+        for (size_t i = 0; i < n; ++i) { x.L[i] = (float)(0.2 * g(rng)); x.R[i] = (float)(0.6 * x.L[i] + 0.1 * g(rng)); }
+        Stereo d(n); for (size_t i = 37; i < n; ++i) { d.L[i] = x.L[i - 37]; d.R[i] = x.R[i - 37]; }
+        auto c = comparePhase(x, d, sr);
+        check(std::abs(c.latencySamples - 37) < 0.05 && c.maxPhaseDeg < 0.5, "phase check: a pure delay reads as latency, 0 deg phase");
+        Stereo e = x; { Biquad q; const double A = std::pow(10.0, 6 / 40.0), w = 2 * M_PI * 1000 / sr, al = std::sin(w) / 2, cw = std::cos(w), a0 = 1 + al / A;
+            q.b0 = (1 + al * A) / a0; q.b1 = -2 * cw / a0; q.b2 = (1 - al * A) / a0; q.a1 = -2 * cw / a0; q.a2 = (1 - al / A) / a0; auto q2 = q; q.apply(e.L); q2.apply(e.R); }
+        auto ce = comparePhase(x, e, sr);
+        check(ce.maxPhaseDeg > 10 && std::abs(ce.latencyMs) < 0.05, "phase check: a bell EQ shows its phase shift");
+        Stereo l = x; for (size_t i = 0; i < n; ++i) { const float gg = (float)(0.7 + 0.3 * std::sin(2 * M_PI * 3.0 * i / sr)); l.L[i] *= gg; l.R[i] *= gg; }   // gain riding, linked
+        auto cl = comparePhase(x, l, sr); std::printf("    gain riding: phase %.2f, L/R move %.2f, coherence %.3f\n", cl.maxPhaseDeg, cl.maxIpdShiftDeg, cl.meanCoherence);
+        check(cl.maxPhaseDeg < 2 && cl.maxIpdShiftDeg < 4, "phase check: linked gain changes keep phase and L/R relations (meter floor ~3 deg)");
     }
     std::printf(fails ? "twotrack: %d FAILED\n" : "twotrack: all passed\n", fails);
     return fails ? 1 : 0;

@@ -39,6 +39,57 @@ inline PeakStats peakStats(const Stereo& x, int sr, double refCeilingDb) {
     return s;
 }
 
+// ------------------------------------------------------------------------------------------------ peak guard
+// Safety for use after a limiter (or any time a change could push peaks up): output = x + g(t) * (y - x), where g is
+// a smooth, linked (L and R together) envelope that is 1 everywhere except around samples that would exceed the
+// ceiling (default: the input's own sample peak), so the result never peaks higher than the input.
+// Construction: per-sample allowed g, then a min filter of radius R and a moving average of the same radius
+// (the average of the windowed minima is <= the allowed g at every sample, so the ceiling holds exactly).
+// Modes: Trim = one static gain on the whole processed track (the waveform stays exactly as processed, costs a
+// little loudness); Envelope = the local guard above (keeps loudness, briefly blends back towards the input around
+// each over); Auto = Trim when the over is at most maxTrimDb, else Envelope.
+enum class GuardMode { Off, Trim, Envelope, Auto };
+struct GuardSettings { GuardMode mode = GuardMode::Auto; double maxTrimDb = 0.5, radiusMs = 5, ceilingDb = 1e9; };
+struct GuardStats { double ceilingDb = 0, overDb = 0, trimDb = 0, guardedMs = 0, minGain = 1; GuardMode used = GuardMode::Off; };
+inline Stereo peakGuard(const Stereo& x, const Stereo& y, int sr, const GuardSettings& gs = {}, GuardStats* st = nullptr) {
+    const size_t n = std::min(x.size(), y.size()); float pk = 0, py = 0;
+    for (size_t i = 0; i < n; ++i) { pk = std::max({ pk, std::abs(x.L[i]), std::abs(x.R[i]) }); py = std::max({ py, std::abs(y.L[i]), std::abs(y.R[i]) }); }
+    const double c = gs.ceilingDb < 1e8 ? std::max((double)pk, dbToGain(gs.ceilingDb)) : (double)pk;
+    if (st) { *st = {}; st->ceilingDb = gainToDb(c); st->overDb = std::max(0.0, gainToDb(py) - gainToDb(c)); }
+    if (gs.mode == GuardMode::Off || py <= c) return y;
+    const double over = gainToDb(py) - gainToDb(c);
+    if (gs.mode == GuardMode::Trim || (gs.mode == GuardMode::Auto && over <= gs.maxTrimDb)) {
+        Stereo out = y; out.scale((float)(c / py)); if (st) { st->trimDb = -over; st->used = GuardMode::Trim; } return out;
+    }
+    if (st) st->used = GuardMode::Envelope;
+    const double radiusMs = gs.radiusMs;
+    std::vector<float> need(n, 1.f); bool any = false;
+    for (size_t i = 0; i < n; ++i) for (int ch = 0; ch < 2; ++ch) {
+        const double xv = ch ? x.R[i] : x.L[i], yv = ch ? y.R[i] : y.L[i], d = yv - xv;
+        if (std::abs(yv) <= c || d == 0) continue;
+        const double g = std::clamp(d > 0 ? (c - xv) / d : (-c - xv) / d, 0.0, 1.0);
+        need[i] = std::min(need[i], (float)g); any = true;
+    }
+    if (!any) return y;
+    const long R = std::max(1L, (long)(radiusMs / 1000 * sr)); std::vector<float> mn(n);
+    { std::vector<size_t> dq(n); size_t h = 0, t = 0;   // sliding-window minimum over [i-R, i+R]
+      for (long i = 0; i < (long)n + R; ++i) {
+          if (i < (long)n) { while (t > h && need[dq[t - 1]] >= need[(size_t)i]) --t; dq[t++] = (size_t)i; }
+          const long o = i - R; if (o < 0) continue;
+          while ((long)dq[h] < o - R) ++h;
+          mn[(size_t)o] = need[dq[h]];
+      } }
+    std::vector<double> ps(n + 1, 0.0); for (size_t i = 0; i < n; ++i) ps[i + 1] = ps[i] + mn[i];
+    Stereo out = y; size_t guarded = 0; double gmin = 1;
+    for (size_t i = 0; i < n; ++i) {
+        const long a = std::max(0L, (long)i - R), b = std::min((long)n - 1, (long)i + R);
+        const double g = std::min((double)need[i], (ps[(size_t)b + 1] - ps[(size_t)a]) / (double)(b - a + 1));
+        if (g < 0.9999) { ++guarded; gmin = std::min(gmin, g); out.L[i] = (float)(x.L[i] + g * (y.L[i] - x.L[i])); out.R[i] = (float)(x.R[i] + g * (y.R[i] - x.R[i])); }
+    }
+    if (st) { st->guardedMs = 1000.0 * guarded / sr; st->minGain = gmin; }
+    return out;
+}
+
 // ------------------------------------------------------------------------------------------------ 1. headroom from phase
 struct HeadroomSettings {
     double loHz = 20, hiHz = 4000;      // rotation nodes from loHz to hiHz; above hiHz the last angle holds (no group delay)
@@ -48,12 +99,13 @@ struct HeadroomSettings {
     double windowMs = 6;
     int rounds = 3, sweeps = 4, power = 10;   // power: 10 or 16 (soft max of the watched samples)
     int fir = 32768;                    // render filter length (latency fir/2, compensated)
+    GuardSettings guard;                // never peak above the input (safety when used after a limiter)
 };
 struct HeadroomResult {
     std::vector<double> nodeHz, thetaDeg;   // the learned curve (node 0 is the fixed DC taper at 0 deg)
     PeakStats before, after;
     double gainedPeakDb = 0, gainedP999Db = 0, maxGroupDelayMs = 0;
-    bool applied = false; int roundsRun = 0;
+    bool applied = false, guarded = false; int roundsRun = 0, sampleRate = 44100; GuardStats guard; GuardSettings guardSettings;
     std::vector<float> fir;                 // the all-pass filter (centred; latency fir/2)
 };
 
@@ -131,7 +183,7 @@ inline double realScore(const Stereo& y, int sr, int p) {
 
 inline HeadroomResult headroomFromPhase(const Stereo& x, int sr, const HeadroomSettings& s = {}) {
     using namespace detail;
-    HeadroomResult R; const auto nodes = makeNodes(s); const int K = (int)nodes.hz.size();
+    HeadroomResult R; R.sampleRate = sr; const auto nodes = makeNodes(s); const int K = (int)nodes.hz.size();
     R.nodeHz = nodes.hz; R.thetaDeg.assign(K, 0.0);
     const double ref = peakStats(x, sr, 0).peakDb; R.before = peakStats(x, sr, ref);
     auto slopeOk = [&](const std::vector<double>& th, int k) {
@@ -225,12 +277,17 @@ inline HeadroomResult headroomFromPhase(const Stereo& x, int sr, const HeadroomS
         if (sc < bestScore) { bestScore = sc; best = cur; bestTheta = theta; R.fir = h; }
     }
     R.thetaDeg = bestTheta; R.applied = !R.fir.empty();
+    if (R.applied && s.guard.mode != GuardMode::Off) { best = peakGuard(x, best, sr, s.guard, &R.guard); R.guarded = true; R.guardSettings = s.guard; }
     R.after = peakStats(best, sr, ref);
     R.gainedPeakDb = R.before.peakDb - R.after.peakDb; R.gainedP999Db = R.before.p999Db - R.after.p999Db;
     if (R.applied) R.maxGroupDelayMs = maxGroupDelayMs(response(nodes, bestTheta, s.fir, sr), s.fir, sr, s.loHz);
     return R;
 }
-inline Stereo applyHeadroom(const Stereo& x, const HeadroomResult& r) { return r.applied ? detail::applyFir(x, r.fir) : x; }
+inline Stereo applyHeadroom(const Stereo& x, const HeadroomResult& r) {
+    if (!r.applied) return x;
+    Stereo y = detail::applyFir(x, r.fir);
+    return r.guarded ? peakGuard(x, y, r.sampleRate, r.guardSettings) : y;
+}
 
 // ------------------------------------------------------------------------------------------------ 2. mono-compatibility repair
 struct MonoSettings {
@@ -243,6 +300,7 @@ struct MonoSettings {
     double smoothMs = 120;      // statistics smoothing (symmetric)
     double attackMs = 20, releaseMs = 400;   // how fast the repair engages and lets go
     int bandsPerOct = 6, N = 8192;
+    GuardSettings guard;        // never peak above the input (safety when used after a limiter)
 };
 struct MonoBand { double hz = 0, lossBeforeDb = 0, lossAfterDb = 0, cancelBefore = 0, cancelAfter = 0; };
 struct MonoResult {
@@ -250,6 +308,7 @@ struct MonoResult {
     double monoLossBeforeDb = 0, monoLossAfterDb = 0;   // whole-song mono sum vs. stereo energy (0 dB = fully coherent, -3 dB = decorrelated)
     double worstBeforeDb = 0, worstAfterDb = 0;         // worst band (fixable loss)
     double secondsTouched = 0, channelLevelChangeDb = 0;
+    GuardStats guard;
     std::vector<std::pair<double, double>> worstMoments;   // (time s, loss dB) of the deepest cancellations, before
 };
 
@@ -371,17 +430,114 @@ inline Stereo monoRepair(const Stereo& x, int sr, const MonoSettings& s, MonoRes
         for (int i = 0; i < N; ++i) { const long j = s0 + i + N; dL[(size_t)j] += da[i].real() / N * w[i] / 1.5; dR[(size_t)j] += db[i].real() / N * w[i] / 1.5; }
     });
     Stereo y = x; for (size_t i = 0; i < x.size(); ++i) { y.L[i] += (float)dL[i + N]; y.R[i] += (float)dR[i + N]; }
+    GuardStats gs; y = peakGuard(x, y, sr, s.guard, &gs);
     if (res) {
         MonoResult& r = *res; r = {}; std::vector<double> lb, cb, la, ca;
         monoReport(x, g, N, sr, s.smoothMs, lb, cb, r.worstBeforeDb, &r.worstMoments);
         monoReport(y, g, N, sr, s.smoothMs, la, ca, r.worstAfterDb, nullptr);
         for (size_t k = 0; k < B; ++k) r.bands.push_back({ g.hz[k], lb[k], la[k], cb[k], ca[k] });
         r.monoLossBeforeDb = wholeMonoLossDb(x); r.monoLossAfterDb = wholeMonoLossDb(y);
-        r.secondsTouched = (double)touched * hop / sr;
+        r.secondsTouched = (double)touched * hop / sr; r.guard = gs;
         double ex = 0, ey = 0; for (size_t i = 0; i < x.size(); ++i) { ex += (double)x.L[i] * x.L[i] + (double)x.R[i] * x.R[i]; ey += (double)y.L[i] * y.L[i] + (double)y.R[i] * y.R[i]; }
         r.channelLevelChangeDb = 10 * std::log10((ey + 1e-30) / (ex + 1e-30));
     }
     return y;
+}
+
+// ------------------------------------------------------------------------------------------------ 3. processor phase check
+// Compares a signal before and after any processor (a limiter, clipper, EQ, the user's whole master chain).
+// The latency is found and removed first: a pure delay (the same on every frequency) does not change any phase
+// relationship. What is left per band:
+//   phaseDeg  - frequency-dependent phase shift through the processor (0 = phase relations kept)
+//   coherence - how much of the output is still a linear copy of the input (1 = none of it is new distortion)
+//   ipdShift  - how far the L/R phase difference moved, moment by moment (0 = stereo phase relations kept;
+//               readings under ~3 deg are the meter's noise floor on partly related L/R material)
+struct PhaseBand { double hz = 0, gainDb = 0, phaseDeg = 0, coherence = 0, ipdShiftDeg = 0, weight = 0; };
+struct PhaseCompare {
+    double latencyMs = 0, latencySamples = 0; bool stereo = false;
+    std::vector<PhaseBand> bands;
+    double maxPhaseDeg = 0, maxIpdShiftDeg = 0, meanCoherence = 0;   // over bands carrying at least 0.1% of the energy
+    std::string error;
+};
+inline PhaseCompare comparePhase(const Stereo& pre, const Stereo& post, int sr) {
+    PhaseCompare R; const size_t n = std::min(pre.size(), post.size());
+    if (n < (size_t)sr) { R.error = "files shorter than 1 s"; return R; }
+    // 1. integer latency: cross-correlation of the mono sums over (up to) 24 s in the middle, +-1 s
+    const size_t seg = std::min<size_t>(n, (size_t)1 << 20), s0 = (n - seg) / 2; const long maxLag = std::min<long>(sr, (long)seg / 4);
+    const int F = nextPow2(seg * 2); std::vector<cplx> A(F, 0.0), B(F, 0.0);
+    for (size_t i = 0; i < seg; ++i) { A[i] = pre.L[s0 + i] + pre.R[s0 + i]; B[i] = post.L[s0 + i] + post.R[s0 + i]; }
+    fftOf(F).transform(A); fftOf(F).transform(B); for (int k = 0; k < F; ++k) A[k] = B[k] * std::conj(A[k]); fftOf(F).transform(A, true);
+    long lag = 0; double best = -1e300;
+    for (long l = -maxLag; l <= maxLag; ++l) { const double v = std::abs(A[(size_t)((l + F) % F)].real()); if (v > best) { best = v; lag = l; } }
+    // 2. averaged cross-spectra (post aligned by the integer lag), per bin, plus per-frame L/R cross-spectra per band
+    const int N = 8192, hop = N / 4, Hb = N / 2 + 1; const auto w = hann(N);
+    std::vector<cplx> Sxy(Hb, 0.0); std::vector<double> Sxx(Hb, 0.0), Syy(Hb, 0.0);
+    std::vector<int> b0, b1; std::vector<double> bhz;
+    { const double binHz = (double)sr / N; int last = 2;
+      for (double f = 20 * std::pow(2.0, 1.0 / 3); f < std::min(20000.0, sr * 0.45); f *= std::pow(2.0, 1.0 / 3)) {
+          const int hi = std::max(last + 1, (int)std::lround(f * std::pow(2.0, 1.0 / 6) / binHz)); if (hi >= Hb) break;
+          b0.push_back(last); b1.push_back(hi); bhz.push_back(std::sqrt((double)last * hi) * binHz); last = hi; } }
+    const size_t NB = bhz.size(); std::vector<double> ipdAcc(NB, 0.0), ipdW(NB, 0.0);
+    double sideE = 0, allE = 0; for (size_t i = 0; i < n; ++i) { sideE += std::pow(pre.L[i] - pre.R[i], 2); allE += std::pow(pre.L[i] + pre.R[i], 2); }
+    R.stereo = sideE > allE * 1e-8;
+    std::vector<cplx> xl(N), xr(N), yl(N), yr(N);
+    const long first = std::max(0L, -lag), last = (long)n - std::max(0L, lag) - N;
+    for (long t = first; t <= last; t += hop) {
+        for (int i = 0; i < N; ++i) { const size_t a = (size_t)(t + i), b = (size_t)(t + lag + i); xl[i] = pre.L[a] * w[i]; xr[i] = pre.R[a] * w[i]; yl[i] = post.L[b] * w[i]; yr[i] = post.R[b] * w[i]; }
+        fftOf(N).transform(xl); fftOf(N).transform(xr); fftOf(N).transform(yl); fftOf(N).transform(yr);
+        for (int f = 0; f < Hb; ++f) { Sxy[f] += yl[f] * std::conj(xl[f]) + yr[f] * std::conj(xr[f]); Sxx[f] += std::norm(xl[f]) + std::norm(xr[f]); Syy[f] += std::norm(yl[f]) + std::norm(yr[f]); }
+        if (!R.stereo) continue;
+        for (size_t k = 0; k < NB; ++k) {
+            cplx cx = 0, cy = 0; double ex = 0;
+            for (int f = b0[k]; f < b1[k]; ++f) { cx += xl[f] * std::conj(xr[f]); cy += yl[f] * std::conj(yr[f]); ex += std::norm(xl[f]) + std::norm(xr[f]); }
+            const double rho = ex > 0 ? 2 * std::abs(cx) / ex : 0;   // only where L and R share a phase relation worth keeping
+            if (rho < 0.5 || std::abs(cy) <= 0) continue;
+            ipdAcc[k] += rho * std::abs(cx) * std::abs(std::arg(cy * std::conj(cx))); ipdW[k] += rho * std::abs(cx);
+        }
+    }
+    // 3. sub-sample latency: parabolic peak of the cross-correlation; refined by the phase slope over 1-10 kHz only
+    //    when what is left there really is a pure delay (a crossover's phase is NOT latency and must stay visible)
+    auto xc = [&](long l) { return std::abs(A[(size_t)((l + F) % F)].real()); };
+    double frac = 0; { const double ym = xc(lag - 1), y0 = xc(lag), yp = xc(lag + 1), d = ym - 2 * y0 + yp; if (d < 0) frac = std::clamp(0.5 * (ym - yp) / d, -0.5, 0.5); }
+    double tau = frac / sr;   // seconds, on top of the integer lag
+    {
+        double num = 0, den = 0, wsum = 0;
+        for (int f = 1; f < Hb; ++f) {
+            const double hz = (double)f * sr / N; if (hz < 1000 || hz > 10000) continue;
+            const double coh = std::norm(Sxy[f]) / (Sxx[f] * Syy[f] + 1e-30); if (coh < 0.8) continue;
+            const double om = 2 * M_PI * hz, wgt = Sxx[f] * coh;
+            num += wgt * std::arg(Sxy[f] * std::polar(1.0, om * tau)) * om; den += wgt * om * om; wsum += wgt;
+        }
+        if (den > 0) {
+            const double dt = -num / den; double res = 0;
+            for (int f = 1; f < Hb; ++f) {
+                const double hz = (double)f * sr / N; if (hz < 1000 || hz > 10000) continue;
+                const double coh = std::norm(Sxy[f]) / (Sxx[f] * Syy[f] + 1e-30); if (coh < 0.8) continue;
+                const double e = std::arg(Sxy[f] * std::polar(1.0, 2 * M_PI * hz * (tau + dt))); res += Sxx[f] * coh * e * e;
+            }
+            if (std::abs(dt * sr) < 1.0 && std::sqrt(res / wsum) < 5 * M_PI / 180) tau += dt;
+        }
+    }
+    R.latencySamples = lag + tau * sr; R.latencyMs = R.latencySamples * 1000.0 / sr;
+    // 4. per band, from per-bin transfer values H = Sxy / Sxx (energy-weighted, so phase sweeping inside a band does not cancel)
+    double eTot = 0; for (int f = 0; f < Hb; ++f) eTot += Sxx[f];
+    double cohSum = 0, wSum = 0;
+    for (size_t k = 0; k < NB; ++k) {
+        cplx ph = 0; double g2 = 0, sxx = 0, coh = 0;
+        for (int f = b0[k]; f < b1[k]; ++f) {
+            if (Sxx[f] <= 0) continue;
+            const cplx H = Sxy[f] / Sxx[f] * std::polar(1.0, 2 * M_PI * f * (double)sr / N * tau);
+            g2 += Sxx[f] * std::norm(H); if (std::abs(H) > 0) ph += Sxx[f] * H / std::abs(H);
+            coh += std::norm(Sxy[f]) / (Syy[f] + 1e-30); sxx += Sxx[f];
+        }
+        PhaseBand b; b.hz = bhz[k]; b.weight = sxx / (eTot + 1e-30);
+        b.gainDb = 10 * std::log10(g2 / (sxx + 1e-30) + 1e-30); b.phaseDeg = std::arg(ph) * 180 / M_PI; b.coherence = coh / (sxx + 1e-30);
+        b.ipdShiftDeg = ipdW[k] > 0 ? ipdAcc[k] / ipdW[k] * 180 / M_PI : 0;
+        R.bands.push_back(b);
+        if (b.weight > 1e-3) { R.maxPhaseDeg = std::max(R.maxPhaseDeg, std::abs(b.phaseDeg)); R.maxIpdShiftDeg = std::max(R.maxIpdShiftDeg, b.ipdShiftDeg); cohSum += b.coherence * b.weight; wSum += b.weight; }
+    }
+    R.meanCoherence = wSum > 0 ? cohSum / wSum : 0;
+    return R;
 }
 
 } // namespace am::studio::twotrack
