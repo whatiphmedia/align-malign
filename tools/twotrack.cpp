@@ -1,7 +1,7 @@
 // twotrack: Auto Malign 2-track mode from the command line (a finished L/R mix).
 //   twotrack <mix.wav> [--headroom] [--mono] [--out prefix]
 //            [--hi Hz] [--slope deg/oct] [--rounds n]              headroom options
-//            [--maxipd deg] [--amount 0..1] [--fold Hz] [--coh x]   mono options
+//            [--maxipd deg] [--amount 0..1] [--fold Hz] [--foldside 0..1] [--coh x]   mono options
 // With neither --headroom nor --mono, both run (mono repair first, then headroom on the repaired mix).
 // Writes <prefix>_headroom.wav / _mono.wav / _both.wav and, for mono, the mono fold-downs <prefix>_monosum_before/after.wav.
 //   twotrack --compare <before.wav> <after.wav>   phase check of any processor or chain (e.g. a bounce before and after your limiter)
@@ -109,6 +109,7 @@ int main(int argc, char** argv) {
         else if (is("--maxipd")) ms.maxIpdDeg = std::atof(argv[++i]);
         else if (is("--amount")) ms.amount = std::atof(argv[++i]);
         else if (is("--fold")) ms.foldHz = std::atof(argv[++i]);
+        else if (is("--foldside")) ms.foldSide = std::atof(argv[++i]);
         else if (is("--coh")) ms.minCoherence = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--simulate")) doSim = true;
         else if (is("--guard")) { const std::string g = argv[++i]; const GuardMode m = g == "off" ? GuardMode::Off : g == "trim" ? GuardMode::Trim : g == "envelope" ? GuardMode::Envelope : GuardMode::Auto; hs.guard.mode = ms.guard.mode = m; }

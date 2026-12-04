@@ -297,6 +297,7 @@ struct MonoSettings {
     double engageDb = -3;       // act only where the coherent part loses more than this in mono (lets go at half of it)
     double maxSlewDegPerS = 720;   // how fast the correction angle may move
     double foldHz = 0;          // >0: below this, align fully and fold the side to mono (1-octave crossover above it)
+    double foldSide = 1;        // 0..1: how much of the side is folded there (0 = align fully, keep the stereo side)
     double smoothMs = 120;      // statistics smoothing (symmetric)
     double attackMs = 20, releaseMs = 400;   // how fast the repair engages and lets go
     int bandsPerOct = 6, N = 8192;
@@ -423,7 +424,7 @@ inline Stereo monoRepair(const Stereo& x, int sr, const MonoSettings& s, MonoRes
         for (int f = 1; f < N / 2; ++f) {
             const int k = bk[f]; const double c = bw[f] * corr[(size_t)t][k] + (1 - bw[f]) * (k + 1 < (int)B ? corr[(size_t)t][k + 1] : 0.0);
             cplx L2 = a[f] * std::polar(1.0, -c / 2), R2 = b[f] * std::polar(1.0, c / 2);
-            if (foldW[f] > 0) { const cplx M = 0.5 * (L2 + R2), S = 0.5 * (L2 - R2) * (1 - foldW[f] * s.amount); L2 = M + S; R2 = M - S; }
+            if (foldW[f] > 0) { const cplx M = 0.5 * (L2 + R2), S = 0.5 * (L2 - R2) * (1 - foldW[f] * s.amount * s.foldSide); L2 = M + S; R2 = M - S; }
             da[f] = L2 - a[f]; db[f] = R2 - b[f]; da[N - f] = std::conj(da[f]); db[N - f] = std::conj(db[f]);
         }
         fftOf(N).transform(da, true); fftOf(N).transform(db, true);
