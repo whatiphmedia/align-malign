@@ -292,13 +292,13 @@ inline Stereo applyHeadroom(const Stereo& x, const HeadroomResult& r) {
 // ------------------------------------------------------------------------------------------------ 2. mono-compatibility repair
 struct MonoSettings {
     double maxIpdDeg = 30;      // coherent L/R phase differences beyond this get turned back to it (30 deg: -0.3 dB in mono)
-                                // defaults = user-approved 'B' (Zoo, 2026-12): 30 deg + fold 120 Hz
+                                // defaults per user (Zoo, 2026-12): 30 deg + full alignment below 120 Hz, stereo bass kept
     double amount = 1;          // 0..1
     double minCoherence = 0.6;  // below this L and R are just different (wide, reverb, decorrelated): left alone
     double engageDb = -3;       // act only where the coherent part loses more than this in mono (lets go at half of it)
     double maxSlewDegPerS = 720;   // how fast the correction angle may move
     double foldHz = 120;        // >0: below this, align fully and fold the side to mono (1-octave crossover above it); 0 = off
-    double foldSide = 1;        // 0..1: how much of the side is folded there (0 = align fully, keep the stereo side)
+    double foldSide = 0;        // 'Mono bass' 0..1: how much of the side is folded there (0 = align fully, keep the stereo bass; default per user)
     double smoothMs = 120;      // statistics smoothing (symmetric)
     double attackMs = 20, releaseMs = 400;   // how fast the repair engages and lets go
     int bandsPerOct = 6, N = 8192;
