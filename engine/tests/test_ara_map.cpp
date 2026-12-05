@@ -1,0 +1,85 @@
+// Auto Malign ARA phase 2: layout -> session mapping (no host needed): names/lanes, changed ranges, timeline assembly,
+// cache keys, the frames cache round trip, and the Studio entry points (setSession, learnMissing, relearnSection).
+#include "am/ara/session_map.h"
+#include "am/studio/studio.h"
+#include <cstdio>
+#include <filesystem>
+using namespace am;
+
+static int fails = 0;
+static void check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what); if (!ok) ++fails; }
+
+static studio::Stereo tone(int sr, double seconds, double f, double a0, double a1) {   // a tone from a0 to a1 s
+    studio::Stereo s((size_t)(seconds * sr));
+    for (size_t i = (size_t)(a0 * sr); i < std::min(s.size(), (size_t)(a1 * sr)); ++i) s.L[i] = s.R[i] = (float)(0.3 * std::sin(2 * M_PI * f * i / sr));
+    return s;
+}
+
+int main() {
+    const int sr = 44100;
+    studio::Log::get().setLevel(studio::Log::Warn);
+    std::printf("ARA session map\n");
+
+    check(ara::displayName("3-Lead Vox") == "Lead Vox" && ara::displayName("Bass") == "Bass" && ara::displayName("12-") == "12-", "names: Live's '<n>-' prefix is dropped");
+    check(!ara::isLane("1-Vox", 65536) && ara::isLane("1-Vox - Lane", 65537) && ara::isLane("x", 3), "lanes: by order and by name");
+
+    // two sources and a layout
+    const studio::Stereo srcA = tone(sr, 10, 220, 0, 10), srcB = tone(sr, 4, 440, 0, 4);
+    auto lookup = [&](const std::string& id) -> const studio::Stereo* { return id == "A" ? &srcA : id == "B" ? &srcB : nullptr; };
+    ara::TrackInfo vox{ "1-Vox#65536", "Vox", 65536, false, { { "A", "441000@44100", 2.0, 3.0, 5.0, 3.0 } } };
+    ara::TrackInfo gtr{ "2-Gtr#131072", "Gtr", 131072, false, { { "B", "176400@44100", 0.0, 4.0, 1.0, 4.0 }, { "Z", "1@1", 0, 1, 20, 1 } } };
+    ara::TrackInfo lane{ "1-Vox - Lane#65537", "Vox - Lane", 65537, true, { { "A", "441000@44100", 0, 1, 0, 1 } } };
+    ara::Layout L; L.tracks = { gtr, vox, lane };
+    auto st = L.sessionTracks();
+    check(st.size() == 2 && st[0]->name == "Vox" && st[1]->name == "Gtr", "session tracks: host order, lanes left out");
+    check(L.length(sr) == (size_t)(30 * sr), "length: rounded up to 30 s");
+
+    int missing = 0, stretched = 0;
+    auto y = ara::assemble(vox, lookup, sr, L.length(sr), &missing, &stretched);
+    const size_t p = (size_t)(5.5 * sr), q = (size_t)(2.5 * sr);
+    check(y.size() == L.length(sr) && y.L[p] == srcA.L[q] && y.L[(size_t)(4.9 * sr)] == 0 && y.L[(size_t)(8.1 * sr)] == 0 && missing == 0 && stretched == 0, "assemble: the region lands at its timeline position, sample exact");
+    missing = 0; ara::assemble(gtr, lookup, sr, L.length(sr), &missing);
+    check(missing == 1, "assemble: a source that is not loaded yet counts as missing");
+    ara::TrackInfo slow = vox; slow.regions[0].playDur = 6.0; stretched = 0;
+    auto z = ara::assemble(slow, lookup, sr, L.length(sr), nullptr, &stretched);
+    check(stretched == 1 && std::abs(z.L[(size_t)(8.0 * sr)]) > 0 && z.L[(size_t)(11.1 * sr)] == 0, "assemble: a stretched region is varispeeded to fit its timeline length");
+
+    // changed ranges
+    ara::TrackInfo moved = vox; moved.regions[0].playStart = 7.0;
+    auto r = ara::changedRange(vox, moved, sr);
+    check(r.a == (size_t)(5.0 * sr) && r.b == (size_t)(10.0 * sr), "changed range: old and new place of a moved region");
+    check(ara::changedRange(vox, vox, sr).len() == 0, "changed range: nothing changed, nothing to re-learn");
+
+    // cache keys
+    const auto k = ara::cacheKey(vox, sr, L.length(sr));
+    check(k.size() == 16 && k == ara::cacheKey(vox, sr, L.length(sr)), "cache key: stable");
+    ara::TrackInfo renamed = vox; renamed.name = "Lead";
+    check(k == ara::cacheKey(renamed, sr, L.length(sr)), "cache key: a rename keeps the learned frames");
+    check(k != ara::cacheKey(moved, sr, L.length(sr)) && k != ara::cacheKey(vox, 48000, L.length(sr)) && k != ara::cacheKey(vox, sr, L.length(sr) * 2), "cache key: layout, rate and length change it");
+    ara::TrackInfo rerec = vox; rerec.regions[0].sourceSig = "441001@44100";
+    check(k != ara::cacheKey(rerec, sr, L.length(sr)), "cache key: a re-recorded source at the same path changes it");
+
+    // Studio entry points + the frames cache
+    std::vector<studio::Stereo> audio = { y, ara::assemble(gtr, lookup, sr, L.length(sr)) };
+    std::vector<studio::TrackState> ts(2); ts[0].name = "Vox"; ts[1].name = "Gtr";
+    studio::Studio S; S.setSession(audio, ts, sr); S.learnMissing();
+    const auto fresh = S.learned[0];
+    const std::string path = (std::filesystem::temp_directory_path() / ("am_ara_test_" + k + ".amlf")).string();
+    check(ara::saveFrames(path, fresh), "frames: saved");
+    studio::TrackLearn back; const bool loaded = ara::loadFrames(path, back);
+    check(loaded && back.levelDb == fresh.levelDb && back.flux == fresh.flux && back.f0 == fresh.f0 && back.sr == sr, "frames: load gives the same frames");
+    studio::Studio S2; S2.setSession(audio, ts, sr); S2.learned[0] = back; S2.learnMissing();
+    check(S2.learned[0].phrases.size() == fresh.phrases.size() && S2.learned[0].onsets == fresh.onsets && S2.learned[1].levelDb == S.learned[1].levelDb, "learnMissing: cached frames derive to the same result, missing ones are learned");
+    std::remove(path.c_str());
+    check(!ara::loadFrames(path, back), "frames: a missing file is a cache miss");
+
+    // an edit: move the vox region, re-learn only that section
+    S2.replaceTrackAudio(0, ara::assemble(moved, lookup, sr, L.length(sr)));
+    S2.relearnSection(r, 0);
+    studio::Studio S3; S3.setSession({ ara::assemble(moved, lookup, sr, L.length(sr)), audio[1] }, ts, sr); S3.learnMissing();
+    check(S2.learned[0].phrases.size() == S3.learned[0].phrases.size() && S2.learned[0].phrases.size() >= 1
+          && std::abs((double)S2.learned[0].phrases[0].a - S3.learned[0].phrases[0].a) < 0.02 * sr, "edit: a section re-learn matches learning the moved track from scratch");
+
+    std::printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+    return fails ? 1 : 0;
+}

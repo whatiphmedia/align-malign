@@ -7,6 +7,7 @@
 #include "undo.h"
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -62,6 +63,30 @@ public:
         AM_LOG(Info) << "folder " << dir << ": " << files.size() << " WAV files";
         return loadFiles(files);
     }
+
+    // ------------------------------------------------------------ hosts that bring their own timeline audio (ARA)
+    // The tracks arrive as timeline audio at `rate` (all the same length). The mix settings stay; track indices change,
+    // so undo history is cleared. learned[i] may then be filled from a cache (frames only) before learnMissing().
+    void setSession(std::vector<Stereo> a, std::vector<TrackState> tracks, int rate) {
+        audio = std::move(a); state.tracks = std::move(tracks); state.tracks.resize(audio.size()); sr = rate;
+        size_t n = 0; for (auto& x : audio) n = std::max(n, x.size()); for (auto& x : audio) x.resize(n);
+        learned.assign(audio.size(), {}); vocalsLearned = {}; history.clear(); cache_.clear(); deriveKey_.clear();
+        AM_LOG(Info) << "session: " << audio.size() << " tracks, " << n / (double)std::max(1, sr) << " s at " << sr << " Hz";
+    }
+    // Same length, same index: the next relearnSection() picks it up.
+    void replaceTrackAudio(size_t i, Stereo a) { if (i >= audio.size()) return; a.resize(length()); audio[i] = std::move(a); cache_.clear(); }
+    // Learns the tracks whose frames are missing; tracks with cached frames are only derived. Then roles and the session.
+    void learnMissing(const std::function<void(size_t, size_t)>& progress = {}) {
+        learned.resize(audio.size());
+        for (size_t i = 0; i < audio.size(); ++i) {
+            auto& L = learned[i];
+            if (L.levelDb.empty()) { L = learnTrack(audio[i], sr, learnSettings); AM_LOG(Info) << "learned " << state.tracks[i].name << ": " << L.phrases.size() << " phrases, " << L.onsets.size() << " onsets"; }
+            else { deriveTrack(L, learnSettings, audio[i].size()); refineEntrances(audio[i], L); AM_LOG(Info) << "from cache " << state.tracks[i].name << ": " << L.phrases.size() << " phrases, " << L.onsets.size() << " onsets"; }
+            if (progress) progress(i + 1, audio.size());
+        }
+        autoRoles(); learnSession();
+    }
+    static int roleFromName(const std::string& n) { return guessRoleByName(n); }
 
     // ------------------------------------------------------------ learning
     void learnAll() {
