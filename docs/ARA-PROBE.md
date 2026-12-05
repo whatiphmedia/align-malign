@@ -24,3 +24,11 @@ Two small tools that record what Live 13 actually supports, before we build ARA 
 - `probe-log.txt` and `probe-summary.txt` from `Documents\Auto Malign ARA Probe\`
 - the newest `set-dump-*.json` (its path is printed in the extension terminal) and the terminal text
 - a line on anything you saw: did audio play through the probe, did the editor open inside Live, what the second ARA plugin did.
+
+## Probe 0.2 re-test (short)
+Replace the `.vst3` with 0.2 (and drop the 0.2 `.ablx` onto Settings → Extensions). Then:
+1. Open a set with 2–3 audio clips, put the probe on them, wait 5 seconds, press play for ~10 seconds.
+2. Right-click a track → **Auto Malign probe: dump set** (this time the set has clips).
+3. Right-click an arrangement time selection on an audio track → **render selection pre-FX**.
+4. Right-click → **set probe gains -6 dB** and check the knobs moved.
+Send `probe-summary.txt`, and the newest `set-dump-*.json`. The log only if the summary is unclear.

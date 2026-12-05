@@ -13,7 +13,7 @@ endif()
 juce_set_ara_sdk_path("${AM_ARA_SDK_DIR}")
 
 juce_add_plugin(AMAraProbe
-  VERSION 0.1.0
+  VERSION 0.2.0
   COMPANY_NAME "KracKill$"
   BUNDLE_ID com.whatiphmedia.amaraprobe
   PLUGIN_MANUFACTURER_CODE Wiph
@@ -32,6 +32,7 @@ target_sources(AMAraProbe PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Probe.cpp)
 target_compile_definitions(AMAraProbe PUBLIC
   JUCE_WEB_BROWSER=0
   JUCE_USE_CURL=0
+  JUCE_USE_MP3AUDIOFORMAT=1
   JUCE_VST3_CAN_REPLACE_VST2=0
   JUCE_DISPLAY_SPLASH_SCREEN=0)
 if(MSVC)

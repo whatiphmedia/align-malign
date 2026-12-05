@@ -104,7 +104,7 @@ export function activate(activation: ActivationContext) {
     const song = api.application.song;
     const tracks = song.tracks;
     const dump = {
-      probe: "auto-malign-set-dump 0.1.0",
+      probe: "auto-malign-set-dump 0.2.0",
       trigger,
       time: new Date().toISOString(),
       tempo: safe("tempo", () => song.tempo),

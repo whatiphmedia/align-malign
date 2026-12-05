@@ -26,7 +26,7 @@ namespace probe
 {
 using namespace juce;
 
-static const char* kVersion = "0.1";
+static const char* kVersion = "0.2";
 
 static String nm (const char* s)   { return s != nullptr && *s != 0 ? String::fromUTF8 (s).quoted() : String ("(no name)"); }
 static String sec (double t)       { return String (t, 3) + "s"; }
@@ -47,6 +47,8 @@ struct Findings
     std::atomic<int> archiveStores { 0 }, archiveRestores { 0 };
     std::atomic<int> instancesTotal { 0 }, instancesAlive { 0 }, maxInstancesAlive { 0 }, araInstances { 0 }, plainInstances { 0 };
     std::atomic<int> plainSawDocs { 0 };
+    std::atomic<int> fileReads { 0 }, fileReadFails { 0 }, noopEdits { 0 };
+    std::atomic<int> rendererSecondsWithAudio { 0 }, rendererSecondsSilent { 0 }, rendererFailedBlocks { 0 }, rateMismatches { 0 };
 
     static void bumpMax (std::atomic<int>& m, int v) { int cur = m.load(); while (v > cur && ! m.compare_exchange_weak (cur, v)) {} }
 };
@@ -152,10 +154,14 @@ void Log::writeSummary()
                  + ", max regions in one document: " + String (f.maxRegionsInDoc.load()) + ", max audio sources: " + String (f.maxSourcesInDoc.load())));
     s.add (item (f.contentReads > 0, "content readers (audio samples readable)", String (f.contentReads.load()) + " sources read, "
                  + String (f.contentReadFails.load()) + " failed, best speed " + String (f.bestReadSpeed.load(), 0) + "x realtime"));
+    s.add (item (f.fileReads > 0, "fallback: read the clip file from the persistent ID path", String (f.fileReads.load()) + " read, " + String (f.fileReadFails.load()) + " failed"));
+    s.add (item (f.rendererSecondsWithAudio > 0, "playback renderer outputs audio while playing",
+                 String (f.rendererSecondsWithAudio.load()) + " renderer-seconds with audio, " + String (f.rendererSecondsSilent.load()) + " silent, "
+                 + String (f.rendererFailedBlocks.load()) + " blocks with failed reads, " + String (f.rateMismatches.load()) + " sources at another sample rate (not resampled)"));
     s.add (item (f.regionPropChanges > 0 || f.sourceContentChanges > 0, "edit notifications",
                  String (f.regionPropChanges.load()) + " region changes (" + String (f.regionSeqMoves.load()) + " moved to another track/lane), "
                  + String (f.sourceContentChanges.load()) + " source content, " + String (f.regionContentChanges.load()) + " region content, "
-                 + String (f.undoDeactivations.load()) + " undo deactivations"));
+                 + String (f.undoDeactivations.load()) + " undo deactivations, " + String (f.noopEdits.load()) + " no-change updates (not logged)"));
     s.add (item (f.maxRegionsInSeq >= 2, "take lanes / several clips per sequence", "max regions in one sequence: " + String (f.maxRegionsInSeq.load())
                  + " (check the snapshots in the log for how lanes appear)"));
     s.add (item (f.tempoEntriesSeen > 0, "musical context (tempo map) readable", String (f.tempoEntriesSeen.load()) + " tempo entries seen"));
@@ -206,12 +212,39 @@ static String colourOf (const ARA::ARAColor* c)
 class ReadJob final : public ThreadPoolJob
 {
 public:
-    ReadJob (int dcIdIn, ARAAudioSource* s) : ThreadPoolJob ("AM probe read"), dcId (dcIdIn), source (s), name (nm (s->getName())) {}
+    ReadJob (int dcIdIn, ARAAudioSource* s, std::shared_ptr<ARAAudioSourceReader> r)
+        : ThreadPoolJob ("AM probe read"), dcId (dcIdIn), name (nm (s->getName())), araReader (std::move (r)),
+          path (pathFromPersistentId (s->getPersistentID())) {}
+
+    // Live 13's persistent ID is base64 of the file path (+ NUL).
+    static String pathFromPersistentId (const std::string& id)
+    {
+        if (id.empty()) return {};
+        MemoryOutputStream out;
+        if (! Base64::convertFromBase64 (out, id.c_str())) return {};
+        return String::fromUTF8 ((const char*) out.getData(), (int) strnlen ((const char*) out.getData(), out.getDataSize()));
+    }
 
     JobStatus runJob() override
     {
-        ARAAudioSourceReader reader (source);
-        if (! reader.isValid()) { fail ("reader not valid"); return jobHasFinished; }
+        if (readAll (*araReader, "ARA (reader made on the message thread)", false))
+            return jobHasFinished;
+
+        // Fallback: the file itself
+        if (path.isEmpty()) { log ("DC#" + String (dcId) + " FILE fallback " + name + ": persistent ID is not a path"); return jobHasFinished; }
+        const File file (path);
+        if (! file.existsAsFile()) { ++findings().fileReadFails; log ("DC#" + String (dcId) + " FILE fallback " + name + ": not found: " + path); return jobHasFinished; }
+        AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> fr (fm.createReaderFor (file));
+        if (fr == nullptr) { ++findings().fileReadFails; log ("DC#" + String (dcId) + " FILE fallback " + name + ": no reader for " + file.getFileExtension()); return jobHasFinished; }
+        readAll (*fr, "FILE " + path, true);
+        return jobHasFinished;
+    }
+
+private:
+    bool readAll (AudioFormatReader& reader, const String& how, bool isFile)
+    {
 
         const auto total = jmin ((int64) reader.lengthInSamples, (int64) (reader.sampleRate * 1200.0));
         const int chunk = 1 << 16;
@@ -224,9 +257,9 @@ public:
 
         for (int64 pos = 0; pos < total; pos += chunk)
         {
-            if (shouldExit()) { fail ("cancelled"); return jobHasFinished; }
+            if (shouldExit()) { fail (how, "cancelled", isFile); return true; }
             const int n = (int) jmin ((int64) chunk, total - pos);
-            if (! reader.read (&buf, 0, n, pos, true, true)) { fail ("read failed at sample " + String (pos)); return jobHasFinished; }
+            if (! reader.read (&buf, 0, n, pos, true, true)) { fail (how, "read failed at sample " + String (pos), isFile); return false; }
             for (int c = 0; c < ch; ++c)
             {
                 auto* d = buf.getReadPointer (c);
@@ -246,31 +279,34 @@ public:
         const auto rms = std::sqrt (sumSq / jmax (1.0, (double) total * ch));
 
         auto& f = findings();
-        ++f.contentReads;
+        ++(isFile ? f.fileReads : f.contentReads);
         double cur = f.bestReadSpeed.load();
         while (speed > cur && ! f.bestReadSpeed.compare_exchange_weak (cur, speed)) {}
 
-        log ("DC#" + String (dcId) + " READ OK " + name + ": " + String (total) + " samples x " + String (ch) + " ch (" + sec (seconds) + ") in "
+        log ("DC#" + String (dcId) + " READ OK via " + how + " " + name + ": " + String (total) + " samples x " + String (ch) + " ch (" + sec (seconds) + ") in "
              + String (ms, 0) + " ms = " + String (speed, 0) + "x realtime | peak " + String (Decibels::gainToDecibels (peak), 1)
              + " dBFS, rms " + String (Decibels::gainToDecibels ((float) rms), 1) + " dBFS, first sound at "
              + (firstNonZero < 0 ? String ("(silent)") : sec ((double) firstNonZero / reader.sampleRate)));
         MessageManager::callAsync ([] { Log::get().writeSummary(); });
-        return jobHasFinished;
+        return true;
     }
 
-private:
-    void fail (const String& why)
+    void fail (const String& how, const String& why, bool isFile)
     {
-        ++findings().contentReadFails;
-        log ("DC#" + String (dcId) + " READ FAILED " + name + ": " + why);
+        ++(isFile ? findings().fileReadFails : findings().contentReadFails);
+        log ("DC#" + String (dcId) + " READ FAILED via " + how + " " + name + ": " + why);
     }
 
     int dcId;
-    ARAAudioSource* source;
     String name;
+    std::shared_ptr<ARAAudioSourceReader> araReader;
+    String path;
 };
 
 //==============================================================================
+class ProbeRenderer;
+struct RendererList { std::mutex m; std::set<ProbeRenderer*> all; };
+
 struct SharedTimeSliceThread final : public TimeSliceThread
 {
     SharedTimeSliceThread() : TimeSliceThread ("AM probe read-ahead") { startThread (Thread::Priority::high); }
@@ -280,14 +316,34 @@ struct SharedTimeSliceThread final : public TimeSliceThread
 class ProbeRenderer final : public ARAPlaybackRenderer
 {
 public:
-    ProbeRenderer (ARA::PlugIn::DocumentController* dc, int dcIdIn, ReadWriteLock& l)
-        : ARAPlaybackRenderer (dc), dcId (dcIdIn), id (registry().nextRenderer++), lockRef (l)
+    ProbeRenderer (ARA::PlugIn::DocumentController* dc, int dcIdIn, ReadWriteLock& l, RendererList& list)
+        : ARAPlaybackRenderer (dc), dcId (dcIdIn), id (registry().nextRenderer++), lockRef (l), listRef (list)
     {
+        { std::lock_guard<std::mutex> g (listRef.m); listRef.all.insert (this); }
         ++findings().playbackRenderers;
         log ("DC#" + String (dcId) + " playback renderer R" + String (id) + " created");
     }
 
-    ~ProbeRenderer() override { log ("DC#" + String (dcId) + " playback renderer R" + String (id) + " destroyed"); }
+    ~ProbeRenderer() override
+    {
+        { std::lock_guard<std::mutex> g (listRef.m); listRef.all.erase (this); }
+        log ("DC#" + String (dcId) + " playback renderer R" + String (id) + " destroyed");
+    }
+
+    // Called once a second from the document controller's timer (message thread): logs what this renderer played.
+    void reportStats()
+    {
+        const int b = blocks.exchange (0);
+        if (b == 0) return;
+        const int fails = failedBlocks.exchange (0);
+        const float pk = peak.exchange (0.0f);
+        auto& f = findings();
+        ++(pk > 1.0e-5f ? f.rendererSecondsWithAudio : f.rendererSecondsSilent);
+        f.rendererFailedBlocks += fails;
+        log ("DC#" + String (dcId) + " R" + String (id) + " played " + String (b) + " blocks: output peak "
+             + (pk > 1.0e-5f ? String (Decibels::gainToDecibels (pk), 1) + " dBFS" : String ("SILENT"))
+             + " (before Probe gain), " + String (fails) + " blocks with failed reads" + (rateMismatch.exchange (false) ? ", SOURCE SAMPLE RATE DIFFERS (not resampled)" : ""));
+    }
 
     void prepareToPlay (double sr, int maxBlock, int numCh, AudioProcessor::ProcessingPrecision, AlwaysNonRealtime anr) override
     {
@@ -357,7 +413,13 @@ public:
 
                 auto* src = r->getAudioModification()->getAudioSource();
                 auto it = readers.find (src);
-                if (it == readers.end() || src->getChannelCount() != numChannels || src->getSampleRate() != sampleRate) { ok = false; continue; }
+                if (it == readers.end() || src->getChannelCount() != numChannels) { ok = false; continue; }
+                if (std::abs (src->getSampleRate() - sampleRate) > 0.5)
+                {
+                    if (! rateMismatch.exchange (true)) ++findings().rateMismatches;
+                    ok = false;
+                    continue;
+                }
 
                 if (auto* b = dynamic_cast<BufferingAudioReader*> (it->second.get()))
                     b->setReadTimeout (mode ? 100 : 0);
@@ -379,6 +441,14 @@ public:
         }
 
         if (! any) buffer.clear();
+        if (pos.getIsPlaying())
+        {
+            ++blocks;
+            if (! ok) ++failedBlocks;
+            const float pk = buffer.getMagnitude (0, numSamples);
+            float cur = peak.load();
+            while (pk > cur && ! peak.compare_exchange_weak (cur, pk)) {}
+        }
         return ok;
     }
 
@@ -393,6 +463,10 @@ private:
     double sampleRate = 48000.0;
     int maxSamples = 512, numChannels = 2;
     std::atomic<int> loggedMode { -1 };
+    RendererList& listRef;
+    std::atomic<int> blocks { 0 }, failedBlocks { 0 };
+    std::atomic<float> peak { 0.0f };
+    std::atomic<bool> rateMismatch { false };
 };
 
 class ProbeEditorRenderer final : public ARAEditorRenderer
@@ -420,7 +494,7 @@ private:
 };
 
 //==============================================================================
-class ProbeDocumentController final : public ARADocumentControllerSpecialisation
+class ProbeDocumentController final : public ARADocumentControllerSpecialisation, private Timer
 {
 public:
     ProbeDocumentController (const ARA::PlugIn::PlugInEntry* entry, const ARA::ARADocumentControllerHostInstance* instance)
@@ -434,11 +508,14 @@ public:
             registry().docs[this] = DocInfo { id, "empty", {} };
         }
         log ("DC#" + String (id) + " document controller CREATED (" + String (f.dcAlive.load()) + " alive in this process)");
+        MessageManager::callAsync ([this, alive = std::weak_ptr<bool> (aliveFlag)] { if (! alive.expired()) startTimer (1000); });
         MessageManager::callAsync ([] { Log::get().writeSummary(); });
     }
 
     ~ProbeDocumentController() override
     {
+        aliveFlag.reset();
+        stopTimer();
         pool.removeAllJobs (true, 5000);
         {
             std::lock_guard<std::mutex> g (registry().m);
@@ -482,14 +559,20 @@ protected:
     void willUpdatePlaybackRegionProperties (ARAPlaybackRegion* r, ARA::PlugIn::PropertiesPtr<ARA::ARAPlaybackRegionProperties> p) override
     {
         auto& f = findings();
+        const bool moved = p->regionSequenceRef != nullptr && r->getRegionSequence() != nullptr
+            && reinterpret_cast<const void*> (p->regionSequenceRef)
+               != static_cast<const void*> (static_cast<ARA::PlugIn::RegionSequence*> (r->getRegionSequence()));
+        if (! moved && std::abs (p->startInPlaybackTime - r->getStartInPlaybackTime()) < 1.0e-9
+            && std::abs (p->durationInPlaybackTime - r->getDurationInPlaybackTime()) < 1.0e-9
+            && std::abs (p->startInModificationTime - r->getStartInAudioModificationTime()) < 1.0e-9
+            && std::abs (p->durationInModificationTime - r->getDurationInAudioModificationTime()) < 1.0e-9)
+        { ++f.noopEdits; return; }
         ++f.regionPropChanges;
         String msg = "DC#" + String (id) + " EDIT region " + nm (r->getName()) + ": play " + sec (r->getStartInPlaybackTime()) + "+" + sec (r->getDurationInPlaybackTime())
                    + " -> " + sec (p->startInPlaybackTime) + "+" + sec (p->durationInPlaybackTime)
                    + ", source " + sec (r->getStartInAudioModificationTime()) + "+" + sec (r->getDurationInAudioModificationTime())
                    + " -> " + sec (p->startInModificationTime) + "+" + sec (p->durationInModificationTime);
-        if (p->regionSequenceRef != nullptr && r->getRegionSequence() != nullptr
-            && reinterpret_cast<const void*> (p->regionSequenceRef)
-               != static_cast<const void*> (static_cast<ARA::PlugIn::RegionSequence*> (r->getRegionSequence())))
+        if (moved)
         {
             ++f.regionSeqMoves;
             msg << " (MOVED to another sequence)";
@@ -522,14 +605,22 @@ protected:
     void didEnableAudioSourceSamplesAccess (ARAAudioSource* s, bool enable) override
     {
         log ("DC#" + String (id) + " samples access " + String (enable ? "ON" : "off") + " for " + nm (s->getName()));
+        // 0.1 created the host reader on a worker thread right inside this callback: every read failed.
+        // 0.2 creates it on the message thread after the callback has returned, then reads on the worker.
         if (enable && readSources.insert (s).second)
-            pool.addJob (new ReadJob (id, s), true);
+            MessageManager::callAsync ([this, s, alive = std::weak_ptr<bool> (aliveFlag)]
+            {
+                if (alive.expired() || readSources.count (s) == 0 || ! s->isSampleAccessEnabled()) return;
+                std::shared_ptr<ARAAudioSourceReader> reader (new ARAAudioSourceReader (s),
+                    [] (ARAAudioSourceReader* r) { MessageManager::callAsync ([r] { delete r; }); });
+                pool.addJob (new ReadJob (id, s, reader), true);
+            });
     }
 
     void willDestroyAudioSource (ARAAudioSource* s) override { readSources.erase (s); }
 
     //------------------------------------------------------------------ renderers
-    ARAPlaybackRenderer* doCreatePlaybackRenderer() noexcept override { return new ProbeRenderer (getDocumentController(), id, processLock); }
+    ARAPlaybackRenderer* doCreatePlaybackRenderer() noexcept override { return new ProbeRenderer (getDocumentController(), id, processLock, renderers); }
     ARAEditorRenderer* doCreateEditorRenderer() noexcept override     { return new ProbeEditorRenderer (getDocumentController(), id); }
     ARAEditorView* doCreateEditorView() noexcept override             { return new ProbeEditorView (getDocumentController(), id); }
 
@@ -623,7 +714,15 @@ private:
         }
     }
 
+    void timerCallback() override
+    {
+        std::lock_guard<std::mutex> g (renderers.m);
+        for (auto* r : renderers.all) r->reportStats();
+    }
+
     const int id;
+    std::shared_ptr<bool> aliveFlag = std::make_shared<bool> (true);
+    RendererList renderers;
     ReadWriteLock processLock;
     ThreadPool pool { ThreadPoolOptions{}.withThreadName ("AM probe reader").withNumberOfThreads (1) };
     std::set<ARAAudioSource*> readSources;
