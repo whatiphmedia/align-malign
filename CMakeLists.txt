@@ -166,3 +166,9 @@ target_link_libraries(AutoMalignStudio
   PUBLIC
     juce::juce_recommended_config_flags
     juce::juce_recommended_warning_flags)
+
+# ---------------------------------------------------------------- ARA probe (ARA phase 1, Live 13): see docs/ARA-PROBE.md
+option(ALIGNMALIGN_BUILD_ARA_PROBE "Build the Auto Malign ARA Probe (fetches the ARA SDK)" ON)
+if(ALIGNMALIGN_BUILD_ARA_PROBE)
+  include(ara/probe/probe.cmake)
+endif()

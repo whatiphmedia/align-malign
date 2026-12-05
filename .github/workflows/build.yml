@@ -38,6 +38,11 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel --target am_engine_test am_convolver_test am_latency_test am_groups_test am_solver_test am_phantom_test am_studio_test am_twotrack_test amsession twotrack AlignMalign_VST3 AlignMalign_Standalone AutoMalignStudio
 
+      - name: Build the ARA probe (phase 1; allowed to fail without blocking the release)
+        id: araprobe
+        continue-on-error: true
+        run: cmake --build build --config Release --parallel --target AMAraProbe_VST3
+
       - name: Engine tests
         run: |
           build\Release\am_engine_test.exe
@@ -62,6 +67,11 @@ jobs:
           Copy-Item docs/INSTALL.md dist/INSTALL.md
           New-Item -ItemType Directory -Force "dist/Ableton Live control surface/AutoMalign" | Out-Null
           Copy-Item live/AutoMalign/__init__.py "dist/Ableton Live control surface/AutoMalign/__init__.py"
+          $probe = "build/AMAraProbe_artefacts/Release/VST3/Auto Malign ARA Probe.vst3"
+          if (Test-Path $probe) { Copy-Item -Recurse $probe "dist/Auto Malign ARA Probe.vst3" }
+          New-Item -ItemType Directory -Force "dist/ARA probe/am-set-dump" | Out-Null
+          Copy-Item -Recurse ara/extension/* "dist/ARA probe/am-set-dump"
+          Copy-Item docs/ARA-PROBE.md "dist/ARA probe/ARA-PROBE.md"
           Compress-Archive -Path dist/* -DestinationPath AutoMalign-Windows-x64.zip -Force
 
       - uses: actions/upload-artifact@v4
