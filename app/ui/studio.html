@@ -176,7 +176,7 @@ const $ = id => document.getElementById(id);
 let S = null;                 // last full session from the app
 let T = 0, LEN = 0;           // playhead, length (s)
 let overview = [];            // per-track peak envelopes
-const ROLES = ['Other', 'Lead', 'Double', 'Beat', 'Return'];
+const ROLES = ['Other', 'Lead', 'Double', 'Beat', 'Return', 'Printed FX'];
 const MIXING_GROUPS = ['doubles', 'throws', 'space', 'triggers', 'returns', 'master', 'session'];
 const PRODUCER_GROUPS = ['producer', 'freeze', 'shimmer', 'roll', 'roll mods', 'reverse reverb', 'response', 'ghost', 'triggers', 'returns', 'master', 'session'];
 const GROUP_TITLE = { doubles: 'Doubles', throws: 'Delay throws', space: 'Space', triggers: 'Triggers', returns: 'Native returns', master: 'Master', session: 'Session',
@@ -241,7 +241,7 @@ function buildTracks() {
     const refOpts = tr.map((o, j) => j === i ? '' : `<option value="${j}" ${t.ref === j ? 'selected' : ''}>${esc(o.name)}</option>`).join('');
     d.innerHTML = `<div class="nm" data-tip="${esc(t.name)}"><i></i>${esc(t.name)}</div>
       <div class="btns"><button class="m ${t.mute ? 'on' : ''}" data-tip="Mute">M</button><button class="s ${t.solo ? 'on' : ''}" data-tip="Solo">S</button></div>
-      <div class="row2"><select class="role" data-tip="Role: Lead (a voice other takes follow), Double (follows its lead: flam fix + split), Beat (gets the phase pocket), Return (a printed effect return), Other.">${ROLES.map((r, k) => `<option value="${k}" ${t.role === k ? 'selected' : ''}>${r}</option>`).join('')}</select>
+      <div class="row2"><select class="role" data-tip="Role: Lead (a voice other takes follow), Double (follows its lead: flam fix + split), Beat (gets the phase pocket), Return (a real return/send track: left out), Printed FX (a printed effect WAV: part of the vocal bus), Other.">${ROLES.map((r, k) => `<option value="${k}" ${t.role === k ? 'selected' : ''}>${r}</option>`).join('')}</select>
       ${t.role === 2 ? `<select class="ref" data-tip="The lead this double follows.">${refOpts}</select>` : ''}</div>
       <div class="row2"><span class="mini" data-tip="Gain (dB). Ctrl+click resets.">gain<input type="range" class="gain" min="-24" max="12" step="0.1" value="${t.gainDb}"></span>
       <span class="mini" data-tip="Pan. Ctrl+click resets.">pan<input type="range" class="pan" min="-1" max="1" step="0.01" value="${t.pan}"></span>

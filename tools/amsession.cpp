@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
             const auto kv = next(); const auto eq = kv.find('='); if (eq == std::string::npos) continue;
             const int t = std::atoi(kv.substr(0, eq).c_str()); const std::string r = kv.substr(eq + 1);
             if (r.rfind("double:", 0) == 0) { st.setTrack(t, "role", TrackState::Double); st.setTrack(t, "ref", std::atoi(r.c_str() + 7)); }
-            else st.setTrack(t, "role", r == "lead" ? TrackState::Lead : r == "beat" ? TrackState::Beat : r == "return" ? TrackState::Return : TrackState::Other);
+            else st.setTrack(t, "role", r == "lead" ? TrackState::Lead : r == "beat" ? TrackState::Beat : r == "return" ? TrackState::Return : r == "fx" ? TrackState::PrintedFx : TrackState::Other);
         }
         else if (a == "--relearn") { const auto v = next(); double s0 = 0, s1 = 0; if (std::sscanf(v.c_str(), "%lf-%lf", &s0, &s1) == 2) st.relearnSection({ (size_t)(s0 * st.sr), (size_t)(s1 * st.sr) }); }
         else if (a == "--track") { const auto v = next(); int t = 0; char field[64] = {}; double val = 0; if (std::sscanf(v.c_str(), "%d.%63[^=]=%lf", &t, field, &val) == 3) st.setTrack(t, field, val); }

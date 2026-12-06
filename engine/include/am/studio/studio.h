@@ -53,7 +53,7 @@ public:
             if (!readWav(p, s, wi)) { AM_LOG(Warn) << "skipped " << p << ": " << wi.error; continue; }
             if (!firstSr) firstSr = wi.sampleRate;
             if (wi.sampleRate != firstSr) { s = resample(s, wi.sampleRate, firstSr); AM_LOG(Warn) << p << ": resampled " << wi.sampleRate << " -> " << firstSr << " Hz"; }
-            TrackState t; t.path = p; t.name = std::filesystem::path(p).stem().string(); t.role = guessRoleByName(t.name);
+            TrackState t; t.path = p; t.name = std::filesystem::path(p).stem().string(); t.role = roleFromName(t.name);
             audio.push_back(std::move(s)); state.tracks.push_back(t);
             AM_LOG(Info) << "loaded " << t.name << " (" << wi.channels << " ch, " << wi.bits << " bit, " << wi.frames / (double)wi.sampleRate << " s)";
         }
@@ -95,7 +95,8 @@ public:
         }
         autoRoles(); learnSession();
     }
-    static int roleFromName(const std::string& n) { return guessRoleByName(n); }
+    // Roles are never detected or guessed: only what the user sets (a tag now, the groups later). No tag = Other.
+    static int roleFromName(const std::string& n) { const int t = roleTag(n); return t >= 0 ? t : TrackState::Other; }
 
     // ------------------------------------------------------------ learning
     void learnAll() {
@@ -207,10 +208,12 @@ public:
             if (t.sendDlyDb > -100) addTrack(dlyIn, i, (float)dbToGain(t.sendDlyDb));
         }
         for (size_t k = 0; k < n; ++k) { vocals.L[k] += side.L[k]; vocals.R[k] -= side.L[k]; }
+        // the vocal bus = the voices plus their printed effects (they overlap): what the beat's pocket is shaped around
+        Stereo vocalBus = vocals; for (size_t i = 0; i < audio.size(); ++i) if (audible(i) && s.tracks[i].role == TrackState::PrintedFx) addTrack(vocalBus, i);
         rederiveIfNeeded(s); const auto& VL = vocalsLearned; const auto singing = singingGate(VL, n);
         // phase pocket on the beat tracks
         if (s.pocketOn && beat.energy() > 0) {
-            PocketSettings ps; ps.amount = s.pocketAmount; ps.attackMs = s.pocketAttackMs; ps.releaseMs = s.pocketReleaseMs; auto pb = pocketFx(beat, vocals, ps, sr);
+            PocketSettings ps; ps.amount = s.pocketAmount; ps.attackMs = s.pocketAttackMs; ps.releaseMs = s.pocketReleaseMs; auto pb = pocketFx(beat, vocalBus, ps, sr);
             for (size_t i = 0; i < audio.size(); ++i) if (audible(i) && s.tracks[i].role == TrackState::Beat) R.stems[i] = Stereo(n);
             for (size_t i = 0; i < audio.size(); ++i) if (audible(i) && s.tracks[i].role == TrackState::Beat) { R.stems[i] = pb; break; }
             if (!host) R.layers.push_back({ "Phase pocket (beat)", pb });
@@ -269,8 +272,8 @@ public:
     std::string summary() const {
         std::ostringstream o; o << "tempo " << bpm() << " BPM, key " << key().name() << "\n";
         for (size_t i = 0; i < state.tracks.size(); ++i) {
-            const auto& t = state.tracks[i]; static const char* rn[] = { "other", "lead", "double", "beat", "return" };
-            o << "  " << i << " " << t.name << ": " << rn[std::clamp(t.role, 0, 4)];
+            const auto& t = state.tracks[i]; static const char* rn[] = { "other", "lead", "double", "beat", "return", "printed fx" };
+            o << "  " << i << " " << t.name << ": " << rn[std::clamp(t.role, 0, 5)];
             if (t.role == TrackState::Double && t.ref >= 0) o << " of " << state.tracks[(size_t)t.ref].name;
             o << "\n";
         }
@@ -299,51 +302,29 @@ private:
             if (k && k < t.name.size() && t.name[k] == ' ') t.name = t.name.substr(k + 1);
         }
     }
-    static int guessRoleByName(std::string n) {
-        for (auto& c : n) c = (char)std::tolower((unsigned char)c);
-        auto has = [&](const char* k) { return n.find(k) != std::string::npos; };
-        if (has("reverb") || has("delay") || has("return") || has("valhalla") || has("verb")) return TrackState::Return;
-        if (has("instrumental") || has("beat") || has("inst") || has("music") || has("band")) return TrackState::Beat;
-        return TrackState::Other;
-    }
-    // Doubles detection: vocal tracks that sing the same notes at the same time are grouped; in each group the most
-    // centred, most active track is the reference (Lead) and the others are Doubles of it. Octave layers form their own groups.
 public:
-    // Role tags in a track name override the guess: [lead] [double] [harmony] (or [vocal]) [beat] [return]. -1 = no tag.
+    // Role tags in a track name: [lead] [double] [harmony] (or [vocal]) [beat] [fx] (printed effect) [return] (real return track). -1 = no tag.
     // A [double] is attached to the lead it matches best; [harmony] is a vocal that is never grouped as a double.
     static int roleTag(std::string n) {
         for (auto& c : n) c = (char)std::tolower((unsigned char)c);
         auto has = [&](const char* k) { return n.find(k) != std::string::npos; };
         if (has("[lead")) return TrackState::Lead; if (has("[double")) return TrackState::Double; if (has("[harmony") || has("[vocal") || has("[other")) return TrackState::Other;
-        if (has("[beat")) return TrackState::Beat; if (has("[return") || has("[fx")) return TrackState::Return; return -1;
+        if (has("[beat")) return TrackState::Beat; if (has("[return")) return TrackState::Return; if (has("[fx")) return TrackState::PrintedFx; return -1;
     }
 private:
+    // Roles are set by the user (tags in the name now; the groups UI later). Nothing is detected: this only applies the tags
+    // and attaches each double to a lead (the one it shares the most notes with, when there are several).
     void autoRoles() {
         std::vector<int> tag(state.tracks.size()); bool anyTag = false;
-        for (size_t i = 0; i < state.tracks.size(); ++i) { tag[i] = roleTag(state.tracks[i].name); if (tag[i] >= 0) { state.tracks[i].role = tag[i]; state.tracks[i].ref = -1; anyTag = true; } }
-        std::vector<size_t> voc; for (size_t i = 0; i < state.tracks.size(); ++i) if (tag[i] < 0 && state.tracks[i].role == TrackState::Other && learned[i].activeShare() > 0.02) voc.push_back(i);
-        auto centred = [&](size_t i) { double el = 0, er = 0; for (size_t k = 0; k < audio[i].size(); k += 4) { el += (double)audio[i].L[k] * audio[i].L[k]; er += (double)audio[i].R[k] * audio[i].R[k]; } return std::abs(10 * std::log10((el + 1e-20) / (er + 1e-20))); };
-        // d doubles r when it sings the same notes (>= 40% of the frames both are pitched) AND mostly while r sings (>= 60% of d's active time)
-        auto doubles = [&](size_t d, size_t r) {
-            const auto &A = learned[d], &B = learned[r]; size_t both = 0, same = 0, act = 0, ov = 0;
-            for (size_t t = 0; t < std::min(A.active.size(), B.active.size()); ++t) { if (A.active[t]) { ++act; if (B.active[t]) ++ov; }
-                if (t < A.f0.size() && t < B.f0.size() && A.f0[t] > 0 && B.f0[t] > 0) { ++both; if (std::abs(1200 * std::log2(A.f0[t] / B.f0[t])) < 50) ++same; } }
-            return both > 30 && (double)same / both >= 0.4 && act && (double)ov / act >= 0.6; };
-        std::vector<size_t> left = voc;
-        while (!left.empty()) {
-            size_t ref = left[0]; double best = -1e9;
-            for (auto i : left) { const double score = learned[i].activeShare() * 10 - centred(i) * 0.3; if (score > best) { best = score; ref = i; } }
-            state.tracks[ref].role = TrackState::Lead; std::vector<size_t> rest;
-            for (auto i : left) if (i != ref) { if (doubles(i, ref)) { state.tracks[i].role = TrackState::Double; state.tracks[i].ref = (int)ref; } else rest.push_back(i); }
-            left.swap(rest);
-        }
+        for (size_t i = 0; i < state.tracks.size(); ++i) { tag[i] = roleTag(state.tracks[i].name); if (tag[i] >= 0) { state.tracks[i].role = tag[i]; anyTag = true; } }
+        for (auto& t : state.tracks) if (t.role == TrackState::Double) t.ref = -1;
         // tagged doubles: the lead (tagged or detected) they share the most notes with
         auto sameNotes = [&](size_t d, size_t r) { const auto &A = learned[d], &B = learned[r]; size_t same = 0;
             for (size_t t = 0; t < std::min(A.f0.size(), B.f0.size()); ++t) if (A.f0[t] > 0 && B.f0[t] > 0 && std::abs(1200 * std::log2(A.f0[t] / B.f0[t])) < 50) ++same; return same; };
         for (size_t d = 0; d < state.tracks.size(); ++d) {
-            if (tag[d] != TrackState::Double) continue; size_t best = 0; int ref = -1;
+            if (state.tracks[d].role != TrackState::Double) continue; size_t best = 0; int ref = -1;
             for (size_t r = 0; r < state.tracks.size(); ++r) if (r != d && state.tracks[r].role == TrackState::Lead) { const size_t m = sameNotes(d, r); if (ref < 0 || m > best) { best = m; ref = (int)r; } }
-            state.tracks[d].ref = ref; if (ref < 0) AM_LOG(Warn) << state.tracks[d].name << " is tagged [double] but there is no lead: tag one track [lead]";
+            state.tracks[d].ref = ref; if (ref < 0) AM_LOG(Warn) << state.tracks[d].name << " is a double but there is no lead: tag one track [lead]";
         }
         AM_LOG(Info) << "roles" << (anyTag ? " (name tags applied)" : "") << ":\n" << summary();
     }

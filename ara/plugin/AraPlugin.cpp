@@ -33,7 +33,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.1.5";
+static const char* kVersion = "0.1.6";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -681,10 +681,8 @@ private:
                 st::TrackState ts;
                 const auto old = std::find (cur.keys.begin(), cur.keys.end(), tracks[i]->key);
                 if (old != cur.keys.end() && (size_t) (old - cur.keys.begin()) < studio.state.tracks.size()) ts = studio.state.tracks[(size_t) (old - cur.keys.begin())];
-                else ts.role = st::Studio::roleFromName (tracks[i]->name);
-                // indices changed: lead/double come from doubles detection, so let it run again (it only looks at "other" tracks)
-                if (ts.role == st::TrackState::Lead || ts.role == st::TrackState::Double) ts.role = st::TrackState::Other;
-                ts.ref = -1;
+                else ts.role = st::Studio::roleFromName (tracks[i]->name);   // a tag, or Other: never guessed
+                ts.ref = -1;   // indices changed: each double is attached to its lead again
                 ts.name = tracks[i]->name; ts.path = tracks[i]->regions.front().sourceId;
                 states.push_back (ts);
             }
@@ -740,11 +738,11 @@ private:
         t << "session: " << (int) cur.keys.size() << " tracks, " << String (cur.length / (double) jmax (1, cur.rate), 0) << " s at " << cur.rate << " Hz"
           << (lanes ? ", " + String ((int) lanes) + " take lane(s) not in the session" : String())
           << "  |  tempo " << String (studio.bpm(), 1) << " BPM, key " << studio.key().name() << "\n\n";
-        static const char* rn[] = { "other", "lead", "double", "beat", "return" };
+        static const char* rn[] = { "other", "lead", "double", "beat", "return", "printed fx" };
         for (size_t i = 0; i < cur.keys.size() && i < studio.state.tracks.size() && i < studio.learned.size(); ++i)
         {
             const auto& s = studio.state.tracks[i]; const auto& l = studio.learned[i];
-            String role = rn[jlimit (0, 4, s.role)];
+            String role = rn[jlimit (0, 5, s.role)];
             if (s.role == st::TrackState::Double && s.ref >= 0 && (size_t) s.ref < studio.state.tracks.size()) role << " of " << studio.state.tracks[(size_t) s.ref].name;
             t << String ((int) i + 1).paddedLeft (' ', 2) << "  " << String (s.name).paddedRight (' ', 22).substring (0, 22) << "  "
               << String ((int) cur.tracks[i].regions.size()).paddedLeft (' ', 3) << " clips  " << role.paddedRight (' ', 18) << "  "

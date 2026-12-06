@@ -13,7 +13,9 @@
 namespace am::studio {
 
 struct TrackState {
-    enum Role { Other = 0, Lead, Double, Beat, Return };
+    // Return = a real return (send) track: left out. PrintedFx = a printed effect WAV (e.g. the vocals' reverb): part of the
+    // vocal bus (overlap, pocket, group corrections) but not of the vocal phrase/gap analysis or the generated effects' source.
+    enum Role { Other = 0, Lead, Double, Beat, Return, PrintedFx };
     std::string name, path;
     double gainDb = 0, pan = 0;            // on top of the stem as exported
     bool mute = false, solo = false;

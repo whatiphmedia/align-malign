@@ -157,13 +157,13 @@ int main() {
         check(last > 0 && sawUndo, "debug log: actions are logged with timestamps and can be read back");
     }
     {   // 9. a whole session from files: load, learn, roles, render, export
-        std::filesystem::create_directories(tmp + "am_sess"); writeWav(tmp + "am_sess/song lead.wav", lead, sr); writeWav(tmp + "am_sess/song dub L.wav", dub, sr);
+        std::filesystem::create_directories(tmp + "am_sess"); writeWav(tmp + "am_sess/song lead [lead].wav", lead, sr); writeWav(tmp + "am_sess/song dub L [double].wav", dub, sr);
         Stereo beat(lead.size()); for (size_t i = 0; i < beat.size(); ++i) { const double t = (double)i / sr; const double ph = std::fmod(t, 0.5); beat.L[i] = beat.R[i] = (float)(0.5 * std::exp(-ph * 30) * std::sin(2 * M_PI * 60 * t)); }
-        writeWav(tmp + "am_sess/song instrumental.wav", beat, sr);
+        writeWav(tmp + "am_sess/song instrumental [beat].wav", beat, sr);
         Studio st; const bool loaded = st.loadFolder(tmp + "am_sess"); st.learnAll();
         int leads = 0, doubles = 0, beats = 0; for (auto& t : st.state.tracks) { leads += t.role == TrackState::Lead; doubles += t.role == TrackState::Double; beats += t.role == TrackState::Beat; }
         std::printf("%s", st.summary().c_str());
-        check(loaded && leads == 1 && doubles == 1 && beats == 1 && std::abs(st.bpm() - 120) < 3, "session: stems load, the double is found with its lead, the beat by name, tempo 120 BPM");
+        check(loaded && leads == 1 && doubles == 1 && beats == 1 && std::abs(st.bpm() - 120) < 3, "session: stems load, roles from the tags (double attached to its lead), tempo 120 BPM");
         st.applyPresetNamed("Doubles: wide and mono-safe"); st.set("rollOn", 1); st.set("rrOn", 1);
         const auto R = st.render(); const bool ex = st.exportAll(tmp + "am_sess_out", R);
         bool finite = true; for (size_t i = 0; i < R.mix.size(); ++i) finite &= std::isfinite(R.mix.L[i]) && std::isfinite(R.mix.R[i]);
@@ -208,7 +208,7 @@ int main() {
     {   // role name tags: [double] goes to the tagged lead; [harmony] stays a vocal; [beat] is a beat
         using am::studio::Studio; using am::studio::TrackState;
         check(Studio::roleTag("13-Audio [lead]") == TrackState::Lead && Studio::roleTag("16 [Double R]") == TrackState::Double && Studio::roleTag("15 [harmony]") == TrackState::Other
-              && Studio::roleTag("melo [beat]") == TrackState::Beat && Studio::roleTag("verb [return]") == TrackState::Return && Studio::roleTag("plain") == -1, "roles: name tags parse");
+              && Studio::roleTag("melo [beat]") == TrackState::Beat && Studio::roleTag("verb [return]") == TrackState::Return && Studio::roleTag("verb [fx]") == TrackState::PrintedFx && Studio::roleTag("plain") == -1, "roles: name tags parse");
         const int sr2 = 22050; const std::vector<std::pair<double, double>> ph2 { { 0.2, 1.3 }, { 1.6, 2.8 } }; const auto v1 = voice(sr2, 3.0, ph2, 220, 0, 1), v2 = voice(sr2, 3.0, ph2, 220, 0.02, 2), v3 = voice(sr2, 3.0, ph2, 330, 0, 3);
         std::vector<am::studio::Stereo> au { v1, v3, v2, v2 }; std::vector<TrackState> ts(4);
         ts[0].name = "13 [lead]"; ts[1].name = "15 [harmony]"; ts[2].name = "16 [double]"; ts[3].name = "17 [double]";
