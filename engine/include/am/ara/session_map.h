@@ -2,7 +2,8 @@
 //   Layout    what the host has: tracks (region sequences) holding regions (a source range placed on the timeline).
 //   assemble  one track's timeline audio from the sources (already at the session rate).
 //   cacheKey  a hash of everything a track's learned frames depend on: the region layout, the sources' persistent IDs,
-//             sample counts and rates, the session rate and length, and the learn version. Same key = same frames.
+//             sample counts and rates, the session rate and the learn version. Same key = same frames. Not the session
+//             length: a longer/shorter session only adds/removes silent frames at the end (fitFrames).
 //   frames    the learned frames (level, consonant band, flux, pitch) saved to / loaded from the disk cache.
 #pragma once
 #include "../studio/learn.h"
@@ -107,8 +108,8 @@ inline Stereo assemble(const TrackInfo& t, const std::function<const Stereo*(con
 
 // ------------------------------------------------------------ cache keys
 inline uint64_t fnv1a(const std::string& s, uint64_t h = 1469598103934665603ull) { for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; } return h; }
-inline std::string cacheKey(const TrackInfo& t, int sr, size_t length) {
-    std::string s = "v" + std::to_string(kLearnVersion) + "|" + std::to_string(sr) + "|" + std::to_string(length);
+inline std::string cacheKey(const TrackInfo& t, int sr) {
+    std::string s = "v" + std::to_string(kLearnVersion) + "|" + std::to_string(sr);
     char b[160];
     for (auto& r : t.regions) {   // sample-exact positions, so float noise in seconds does not change the key
         std::snprintf(b, sizeof b, "|%lld,%lld,%lld,%lld", (long long)std::llround(r.srcStart * sr), (long long)std::llround(r.srcDur * sr), (long long)std::llround(r.playStart * sr), (long long)std::llround(r.playDur * sr));
@@ -134,6 +135,15 @@ inline bool saveFrames(const std::string& path, const TrackLearn& L) {
     if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
     return true;
 }
+// Fits cached frames to a session of `length` samples: cut, or extend with the last frame (the track's trailing
+// silence, since the session always ends after the last region). Returns false if the frames don't fit at all.
+inline bool fitFrames(TrackLearn& L, size_t length) {
+    if (L.hopL <= 0 || L.hopF <= 0 || L.levelDb.empty() || L.hfDb.empty() || L.f0.size() != L.levelDb.size() || L.flux.size() != L.hfDb.size()) return false;
+    const size_t nL = length / (size_t)L.hopL + 1, nF = length / (size_t)L.hopF + 1;
+    L.levelDb.resize(nL, L.levelDb.back()); L.f0.resize(nL, L.f0.back()); L.hfDb.resize(nF, L.hfDb.back()); L.flux.resize(nF, L.flux.back());
+    return true;
+}
+
 // Frames only: the caller derives (deriveTrack + refineEntrances) with its own settings and audio.
 inline bool loadFrames(const std::string& path, TrackLearn& L) {
     std::FILE* f = std::fopen(path.c_str(), "rb"); if (!f) return false;

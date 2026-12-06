@@ -51,13 +51,14 @@ int main() {
     check(ara::changedRange(vox, vox, sr).len() == 0, "changed range: nothing changed, nothing to re-learn");
 
     // cache keys
-    const auto k = ara::cacheKey(vox, sr, L.length(sr));
-    check(k.size() == 16 && k == ara::cacheKey(vox, sr, L.length(sr)), "cache key: stable");
+    const auto k = ara::cacheKey(vox, sr);
+    check(k.size() == 16 && k == ara::cacheKey(vox, sr), "cache key: stable");
     ara::TrackInfo renamed = vox; renamed.name = "Lead";
-    check(k == ara::cacheKey(renamed, sr, L.length(sr)), "cache key: a rename keeps the learned frames");
-    check(k != ara::cacheKey(moved, sr, L.length(sr)) && k != ara::cacheKey(vox, 48000, L.length(sr)) && k != ara::cacheKey(vox, sr, L.length(sr) * 2), "cache key: layout, rate and length change it");
+    check(k == ara::cacheKey(renamed, sr), "cache key: a rename keeps the learned frames");
+    check(k != ara::cacheKey(moved, sr) && k != ara::cacheKey(vox, 48000), "cache key: layout and rate change it");
+    check(k == ara::cacheKey(vox, sr), "cache key: the session length does not (frames are fitted)");
     ara::TrackInfo rerec = vox; rerec.regions[0].sourceSig = "441001@44100";
-    check(k != ara::cacheKey(rerec, sr, L.length(sr)), "cache key: a re-recorded source at the same path changes it");
+    check(k != ara::cacheKey(rerec, sr), "cache key: a re-recorded source at the same path changes it");
 
     // Studio entry points + the frames cache
     std::vector<studio::Stereo> audio = { y, ara::assemble(gtr, lookup, sr, L.length(sr)) };
@@ -70,6 +71,16 @@ int main() {
     check(loaded && back.levelDb == fresh.levelDb && back.flux == fresh.flux && back.f0 == fresh.f0 && back.sr == sr, "frames: load gives the same frames");
     studio::Studio S2; S2.setSession(audio, ts, sr); S2.learned[0] = back; S2.learnMissing();
     check(S2.learned[0].phrases.size() == fresh.phrases.size() && S2.learned[0].onsets == fresh.onsets && S2.learned[1].levelDb == S.learned[1].levelDb, "learnMissing: cached frames derive to the same result, missing ones are learned");
+    // a longer session: the fitted frames give the same result as learning the longer track
+    {
+        const size_t len2 = L.length(sr) * 2;
+        studio::TrackLearn f = back; const bool fit = ara::fitFrames(f, len2);
+        studio::Stereo y2 = y; y2.resize(len2);
+        studio::Studio S4; S4.setSession({ y2, ara::assemble(gtr, lookup, sr, len2) }, ts, sr); S4.learned[0] = f; S4.learnMissing();
+        const auto direct = studio::learnTrack(y2, sr, S4.learnSettings);
+        check(fit && f.levelDb.size() == direct.levelDb.size() && f.levelDb.back() == direct.levelDb.back() && f.hfDb.back() == direct.hfDb.back()
+              && S4.learned[0].onsets == direct.onsets, "fitFrames: a longer session needs no re-learn");
+    }
     std::remove(path.c_str());
     check(!ara::loadFrames(path, back), "frames: a missing file is a cache miss");
 

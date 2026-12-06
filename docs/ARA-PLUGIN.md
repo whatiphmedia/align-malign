@@ -1,4 +1,4 @@
-# Auto Malign ARA 0.1 (ARA phase 2: shell + learning)
+# Auto Malign ARA 0.1.1 (ARA phase 2: shell + learning)
 
 What it does now: learns every clip that uses it, as one session. It does **not** process audio yet (phase 3): clips play dry, resampled to the set's rate.
 

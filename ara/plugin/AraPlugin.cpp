@@ -26,7 +26,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.1";
+static const char* kVersion = "0.1.1";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -342,26 +342,34 @@ private:
             const std::string id = s->getPersistentID(), name = s->getName() != nullptr ? s->getName() : "(no name)";
             const String path = pathFromPersistentId (id);
             const int gen = ++readGen[id];
+            const int64 srcCount = (int64) s->getSampleCount(); const double srcRate = s->getSampleRate();
+            ++readsPending;
             if (progressOpen.insert (s).second) s->notifyAnalysisProgressStarted();
             std::shared_ptr<ARAAudioSourceReader> reader (new ARAAudioSourceReader (s), [] (ARAAudioSourceReader* r) { MessageManager::callAsync ([r] { delete r; }); });
-            readPool.addJob ([this, reader, id, name, path, rate, gen, alive = std::weak_ptr<bool> (aliveFlag)]
+            readPool.addJob ([this, reader, id, name, path, rate, gen, srcCount, srcRate, alive = std::weak_ptr<bool> (aliveFlag)]
             {
+                struct Done { std::weak_ptr<bool> a; std::atomic<int>& n; ~Done() { if (! a.expired()) --n; } } done { alive, readsPending };
                 const auto t0 = Time::getMillisecondCounterHiRes();
-                String why, how = "ARA";
-                auto p = readAll (*reader, rate, why);
-                if (p == nullptr)
+                AudioFormatManager fm; fm.registerBasicFormats();
+                std::unique_ptr<AudioFormatReader> fr (File::isAbsolutePath (path) && File (path).existsAsFile() ? fm.createReaderFor (File (path)) : nullptr);
+                // The file is much faster than the host reader, but only exact: same length and rate as the ARA source
+                // (an MP3 decoder that keeps the encoder delay would shift the audio, and then the lengths differ).
+                const bool fileExact = fr != nullptr && fr->lengthInSamples == srcCount && std::abs (fr->sampleRate - srcRate) < 0.5;
+                String why, how = fileExact ? "file" : "ARA";
+                SourceStore::Ptr p = fileExact ? readAll (*fr, rate, why) : nullptr;
+                if (p == nullptr) { how = "ARA"; p = readAll (*reader, rate, why); }
+                if (p == nullptr && fr != nullptr)
                 {
-                    AM_LOG (Warn) << "ARA read failed for " << name << " (" << why << "), trying the file " << path;
-                    AudioFormatManager fm; fm.registerBasicFormats(); how = "file";
-                    std::unique_ptr<AudioFormatReader> fr (File::isAbsolutePath (path) ? fm.createReaderFor (File (path)) : nullptr);
-                    if (fr != nullptr) p = readAll (*fr, rate, why);
+                    AM_LOG (Warn) << "ARA read failed for " << name << " (" << why << "), using the file (length " << (int64) fr->lengthInSamples << " vs " << srcCount << ")";
+                    how = "file (inexact)"; p = readAll (*fr, rate, why);
                 }
                 if (alive.expired()) return;
                 if (p == nullptr) { AM_LOG (Error) << "cannot read " << name << ": " << why; return; }
                 const double secs = (double) p->size() / rate, ms = Time::getMillisecondCounterHiRes() - t0;
                 const bool kept = store.put (id, p, rate);
                 AM_LOG (Info) << "read " << name << " via " << how << ": " << secs << " s at " << rate << " Hz in " << (int) ms << " ms ("
-                              << (int) (secs / jmax (0.001, ms / 1000.0)) << "x realtime)" << (kept ? "" : ", dropped: the session rate changed meanwhile");
+                              << (int) (secs / jmax (0.001, ms / 1000.0)) << "x realtime)" << (kept ? "" : ", dropped: the session rate changed meanwhile")
+                              << (how == "ARA" && fr != nullptr ? " (file length " + String ((int64) fr->lengthInSamples) + " vs " + String (srcCount) + ")" : String());
                 if (kept) MessageManager::callAsync ([this, gen, id, alive] { if (! alive.expired() && readGen[id] == gen) kickDebounce(); });
             });
         });
@@ -417,11 +425,15 @@ private:
         Cur nx; nx.rate = rate; nx.length = len;
         for (auto* t : tracks)
         {
-            nx.keys.push_back (t->key); nx.cacheKeys.push_back (sm::cacheKey (*t, rate, len)); nx.tracks.push_back (*t);
+            nx.keys.push_back (t->key); nx.cacheKeys.push_back (sm::cacheKey (*t, rate)); nx.tracks.push_back (*t);
             bool ready = true; for (auto& r : t->regions) ready &= srcs[r.sourceId] != nullptr;
             nx.ready.push_back (ready);
         }
         nx.how.assign (tracks.size(), "unchanged");
+        // Learning silence and then re-learning each track as its audio arrives costs double: wait for the reads.
+        const int ready = (int) std::count (nx.ready.begin(), nx.ready.end(), true);
+        if (ready < (int) tracks.size() && readsPending.load() > 0 && ! force)
+        { publish (L, "reading audio: " + String (ready) + "/" + String ((int) tracks.size()) + " tracks ready"); return; }
         const bool structural = force || rate != cur.rate || len != cur.length || nx.keys != cur.keys;
 
         if (structural)
@@ -446,7 +458,7 @@ private:
             {
                 if (force || ! nx.ready[i]) { nx.how[i] = nx.ready[i] ? "learned" : "learned (waiting for audio)"; continue; }
                 st::TrackLearn f;
-                if (sm::loadFrames (cacheFile (nx.cacheKeys[i]), f) && f.sr == rate && f.levelDb.size() == len / (size_t) f.hopL + 1)
+                if (sm::loadFrames (cacheFile (nx.cacheKeys[i]), f) && f.sr == rate && sm::fitFrames (f, len))
                 { studio.learned[i] = std::move (f); hit[i] = true; nx.how[i] = "cache"; }
                 else nx.how[i] = "learned";
             }
@@ -513,10 +525,11 @@ private:
     sm::Layout lastLayout, pendingLayout;
     std::mutex layoutLock, statusLock;
     String status = header() + "  |  waiting for clips", progress, table;
+    std::atomic<int> readsPending { 0 };
     std::atomic<bool> syncQueued { false }, syncBusy { false }, forceNext { false };
     st::Studio studio;   // worker thread only
     Cur cur;             // worker thread only
-    ThreadPool readPool { ThreadPoolOptions{}.withThreadName ("AM ARA reader").withNumberOfThreads (2) };
+    ThreadPool readPool { ThreadPoolOptions{}.withThreadName ("AM ARA reader").withNumberOfThreads (1) };
     ThreadPool worker { ThreadPoolOptions{}.withThreadName ("AM ARA learner").withNumberOfThreads (1) };
 };
 
