@@ -169,6 +169,42 @@ int main() {
         bool finite = true; for (size_t i = 0; i < R.mix.size(); ++i) finite &= std::isfinite(R.mix.L[i]) && std::isfinite(R.mix.R[i]);
         check(ex && finite && R.mix.peak() > 0 && std::filesystem::exists(tmp + "am_sess_out/Mix.wav") && std::filesystem::exists(tmp + "am_sess_out/FX Roll.wav"), "render + export: processed stems, effect layers and the mix are written");
     }
+    {   // 10. host mode (ARA): only processed tracks get stems, extras match the default render
+        const int hsr = 22050;
+        const std::vector<std::pair<double, double>> hp = { { 0.4, 1.4 }, { 1.9, 3.0 } };
+        const auto hl = voice(hsr, 3.6, hp, 220, 0, 1), hd = voice(hsr, 3.6, hp, 220 * 1.003, 0.02, 2, -0.5);
+        Stereo hb(hl.size()); for (size_t i = 0; i < hb.size(); ++i) { const double t = (double)i / hsr; hb.L[i] = hb.R[i] = (float)(0.3 * std::exp(-std::fmod(t, 0.5) * 30) * std::sin(2 * M_PI * 60 * t)); }
+        std::vector<TrackState> ts(3); ts[0].name = "Lead"; ts[1].name = "Double"; ts[2].name = "Beat";
+        Studio st; st.setSession({ hl, hd, hb }, ts, hsr); st.learnMissing();
+        st.state.tracks[0].role = TrackState::Lead; st.state.tracks[0].ref = -1; st.state.tracks[1].role = TrackState::Double; st.state.tracks[1].ref = 0; st.state.tracks[2].role = TrackState::Beat;
+        st.relearnVocals(); st.state.pocketOn = 0; st.state.masterDb = 0; st.state.doublesOn = 1;
+        auto maxDiff = [](const Stereo& a, const Stereo& b) { double d = 0; if (a.size() != b.size()) return 1e9; for (size_t i = 0; i < a.size(); ++i) d = std::max({ d, (double)std::abs(a.L[i] - b.L[i]), (double)std::abs(a.R[i] - b.R[i]) }); return d; };
+        const auto D = st.render(st.state), H = st.render(st.state, RenderOptions{ true });
+        check(H.stems.size() == 3 && H.stems[0].size() == 0 && H.stems[2].size() == 0 && H.stems[1].size() == hl.size(), "host render: Lead and Beat (pocket off) have no stem, the Double has one");
+        check(maxDiff(H.stems[1], D.stems[1]) < 1e-5 && D.stems[1].peak() > 0, "host render: the Double's stem equals the default render's");
+        check(H.mix.size() == 0 && H.original.size() == 0 && H.layers.empty(), "host render: mix, original and layers are left empty");
+        Stereo sum(hl.size()); for (auto& x : D.stems) sum.add(x); sum.add(D.extras);
+        check(maxDiff(sum, D.mix) < 1e-4, "default render: mix is the sum of the stems and the extras (master 0 dB)");
+        // with effects on, extras match between the two modes
+        st.state.throwsOn = 1; st.state.tracks[0].sendRevDb = -6;
+        const auto D2 = st.render(st.state), H2 = st.render(st.state, RenderOptions{ true });
+        std::printf("    host extras: peak %.3g, max diff to the default render %.2e\n", D2.extras.peak(), maxDiff(H2.extras, D2.extras));
+        check(D2.extras.peak() > 1e-4 && maxDiff(H2.extras, D2.extras) < 1e-4, "host render: extras (throws, send reverb) match the default render's");
+        check(H2.stems[0].size() == 0 && maxDiff(H2.stems[1], D2.stems[1]) < 1e-5, "host render: stems unchanged by effects");
+        ProjectState byp = st.state; byp.bypass = 1; const auto HB = st.render(byp, RenderOptions{ true });
+        bool allEmpty = true; for (auto& x : HB.stems) allEmpty &= x.size() == 0;
+        check(allEmpty && HB.extras.size() == 0, "host render: bypass gives no stems and no extras");
+        // pocket on: the beat becomes a processed track
+        ProjectState pk = st.state; pk.pocketOn = 1; const auto HP = st.render(pk, RenderOptions{ true });
+        check(HP.stems[2].size() == hl.size() && HP.stems[0].size() == 0, "host render: with the pocket on, the beat gets a stem");
+        // tempo and key order: user > host > learned
+        Studio o; o.learnedBpm = 100; o.learnedKey = { 9, true, 0 }; ProjectState ps;
+        bool t1 = o.tempoFor(ps) == 100; o.hostBpm = 90; bool t2 = o.tempoFor(ps) == 90; ps.bpm = 140; bool t3 = o.tempoFor(ps) == 140;
+        check(t1 && t2 && t3, "tempo: user, then host, then learned");
+        ProjectState pk2; bool k1 = o.keyFor(pk2).tonic == 9 && o.keyFor(pk2).minor; o.hostKeyTonic = 7; o.hostKeyMinor = false; bool k2 = o.keyFor(pk2).tonic == 7 && !o.keyFor(pk2).minor;
+        pk2.keyTonic = 2; pk2.keyMinor = 1; bool k3 = o.keyFor(pk2).tonic == 2 && o.keyFor(pk2).minor; pk2.keyTonic = 0; bool k4 = o.keyFor(pk2).tonic == 0;
+        check(k1 && k2 && k3 && k4, "key: user (tonic 0 counts), then host, then learned");
+    }
     std::printf(fails ? "%d FAILED\n" : "all checks passed\n", fails);
     return fails ? 1 : 0;
 }

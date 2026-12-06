@@ -1,4 +1,4 @@
-// Auto Malign ARA, phase 2: the ARA shell + learning (see claude/plan-ara-live13.md, claude/ara-phase1-probe.md).
+// Auto Malign ARA, phase 3: processing + playback (see claude/plan-ara-live13.md, claude/ara-phase2-shell.md).
 //
 //   ARA document controller  ->  one am::studio::Studio session
 //     region sequences (Live tracks; take lanes are kept out)  ->  Studio tracks
@@ -8,7 +8,11 @@
 //   Edits are debounced (300 ms after the last one), then only the changed section of the changed tracks is re-learned.
 //   Learned frames are cached on disk by a hash of the track's region layout (sources' persistent IDs, rates, lengths),
 //   so reopening a set does not re-learn.
-//   The playback renderer plays the dry, resampled timeline (processing arrives in phase 3).
+//   After every sync or setting change the session is rendered (Studio host mode) into an immutable RenderSet:
+//   a processed stem for each track whose audio differs from dry (doubles, pocket), the regions it was made from, and the
+//   session-wide extras (effects, returns, throws). A region plays its processed stem only while it sits where it was
+//   rendered (else dry, "updating"), with a 10 ms crossfade. The extras play on the plain instance on the Main track.
+//   Tempo/key come from Live (ARA musical context). The settings are stored in the ARA archive (the Live set).
 //   The editor is a debug view: session, tracks, and the live log (also in Documents/Auto Malign/ARA/ara-log.txt).
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -28,7 +32,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.1.2";
+static const char* kVersion = "0.1.3";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -116,6 +120,48 @@ static SourceStore::Ptr readAll (AudioFormatReader& r, int targetRate, String& w
 }
 
 //==============================================================================
+// One rendered state of the session. Immutable once published; the audio threads hold it by shared_ptr.
+struct RenderSet
+{
+    struct Track { std::shared_ptr<const st::Stereo> stem; std::vector<sm::RegionInfo> regions; };   // stem null = dry
+    int rate = 0, version = 0;
+    bool bypass = false;
+    std::map<const void*, Track> tracks;                 // by region sequence (ARARegionSequence*)
+    std::shared_ptr<const st::Stereo> extras;            // effects, returns, throws; null = none
+};
+using RenderPtr = std::shared_ptr<const RenderSet>;
+
+// Holds the current and the previous set, so a reader on the audio thread rarely drops the last reference.
+struct RenderSlot
+{
+    SpinLock lock;
+    RenderPtr cur, prev;
+    std::atomic<int> version { 0 };
+    void publish (RenderPtr p)
+    {
+        RenderPtr old;   // freed here, on the publishing thread
+        { const SpinLock::ScopedLockType g (lock); old = std::move (prev); prev = std::move (cur); cur = std::move (p); }
+        ++version;
+    }
+    bool tryGet (RenderPtr& out) { const SpinLock::ScopedTryLockType g (lock); if (! g.isLocked()) return false; out = cur; return true; }
+};
+static RenderSlot& fxSlot() { static RenderSlot s; return s; }   // the session FX, for the plain instance on the Main track
+
+// Work queued or running in any document controller. An offline render (export) waits for it, bounded.
+static std::atomic<int> gBusy { 0 };
+static std::atomic<int> gFxPlayers { 0 };   // plain instances set to play the session FX (should be exactly one)
+static void waitForSessionOffline()
+{
+    if (gBusy.load() == 0) return;
+    const auto t0 = Time::getMillisecondCounter();
+    while (gBusy.load() > 0 && Time::getMillisecondCounter() - t0 < 20000) Thread::sleep (20);
+    st::LogLine (gBusy.load() > 0 ? st::Log::Warn : st::Log::Info) << "offline render waited " << (int) (Time::getMillisecondCounter() - t0) << " ms for the session"
+                                                         << (gBusy.load() > 0 ? " (gave up: parts may be dry)" : "");
+}
+
+static const void* seqPtr (const std::string& hexKey) { return (const void*) (uintptr_t) std::stoull (hexKey, nullptr, 16); }
+
+//==============================================================================
 class AmDocumentController;
 
 struct Registry   // every document controller in this process, so a plain (track/master) instance can show the session
@@ -129,18 +175,20 @@ struct Registry   // every document controller in this process, so a plain (trac
 static Registry& registry() { static Registry r; return r; }
 
 //==============================================================================
-// Plays the dry timeline from the store (resampled), or the host reader while the store has nothing yet.
+// Plays each region's processed stem from the RenderSet when it was rendered where the region is now; otherwise the dry
+// timeline from the store (resampled), or the host reader while the store has nothing yet. 10 ms crossfades between them.
 class AmRenderer final : public ARAPlaybackRenderer
 {
 public:
-    AmRenderer (ARA::PlugIn::DocumentController* dc, SourceStore& s, ReadWriteLock& l) : ARAPlaybackRenderer (dc), store (s), lockRef (l) {}
+    AmRenderer (ARA::PlugIn::DocumentController* dc, SourceStore& s, ReadWriteLock& l, RenderSlot& rs) : ARAPlaybackRenderer (dc), store (s), lockRef (l), slot (rs) {}
 
     void prepareToPlay (double sr, int maxBlock, int numCh, AudioProcessor::ProcessingPrecision, AlwaysNonRealtime anr) override
     {
         sampleRate = sr; numChannels = numCh;
         tempBuffer = std::make_unique<AudioBuffer<float>> (numChannels, maxBlock);
         offline = anr == AlwaysNonRealtime::yes;
-        readers.clear(); data.clear(); seenVersion = -1;
+        readers.clear(); data.clear(); seenVersion = -1; set.reset(); seenSet = -1;
+        weights.clear(); weights.reserve (512); fadeStep = (float) (1.0 / (0.010 * sr));
         for (auto* r : getPlaybackRegions())
         {
             auto* src = r->getAudioModification()->getAudioSource();
@@ -153,14 +201,17 @@ public:
                        << ", " << getPlaybackRegions().size() << " regions";
     }
 
-    void releaseResources() override { readers.clear(); tempBuffer.reset(); data.clear(); }
+    void releaseResources() override { readers.clear(); tempBuffer.reset(); data.clear(); set.reset(); }
 
     bool processBlock (AudioBuffer<float>& buffer, AudioProcessor::Realtime realtime, const AudioPlayHead::PositionInfo& pos) noexcept override
     {
         buffer.clear();
+        if (realtime == AudioProcessor::Realtime::no) waitForSessionOffline();
         const ScopedTryReadLock lk (lockRef);
-        if (! lk.isLocked() || ! pos.getIsPlaying()) return true;
-        refresh();
+        if (! lk.isLocked()) return true;
+        refresh(); refreshSet();
+        if (! pos.getIsPlaying()) return true;
+        const bool useSet = set != nullptr && ! set->bypass && std::abs (set->rate - sampleRate) < 0.5;
 
         const int n = buffer.getNumSamples();
         const int64 t0 = pos.getTimeInSamples().orFallback (0);
@@ -174,16 +225,35 @@ public:
             const double s0 = r->getStartInAudioModificationTime() * sampleRate;
             const double ratio = r->getDurationInPlaybackTime() > 0 ? r->getDurationInAudioModificationTime() / r->getDurationInPlaybackTime() : 1.0;
 
+            // the processed stem, if this region is where the render put it
+            const st::Stereo* proc = nullptr;
+            if (useSet)
+                if (auto t = set->tracks.find ((const void*) r->getRegionSequence<ARARegionSequence>()); t != set->tracks.end() && t->second.stem != nullptr
+                    && sm::renderedHere (t->second.regions, src->getPersistentID(), r->getStartInAudioModificationTime(), r->getDurationInAudioModificationTime(),
+                                         r->getStartInPlaybackTime(), r->getDurationInPlaybackTime()))
+                    proc = t->second.stem.get();
+            const float target = proc != nullptr ? 1.f : 0.f;
+            float& w = weightFor (r, target);
+
             auto it = data.find (src);
-            if (it != data.end() && it->second != nullptr)
+            const st::Stereo* dry = it != data.end() ? it->second.get() : nullptr;
+            if (dry != nullptr || proc != nullptr || w != target)
             {
-                const auto& x = *it->second;
                 for (int i = a; i < b; ++i)
                 {
-                    const double sp = s0 + ((double) (t0 + i) - p0) * ratio;
-                    if (sp < 0 || sp >= (double) x.size() - 1) continue;
-                    const size_t k = (size_t) sp; const float f = (float) (sp - (double) k);
-                    const float l = x.L[k] + f * (x.L[k + 1] - x.L[k]), rr = x.R[k] + f * (x.R[k + 1] - x.R[k]);
+                    float l = 0, rr = 0;
+                    if (w < 1.f && dry != nullptr)
+                    {
+                        const auto& x = *dry;
+                        const double sp = s0 + ((double) (t0 + i) - p0) * ratio;
+                        if (sp >= 0 && sp < (double) x.size() - 1)
+                        {
+                            const size_t k = (size_t) sp; const float f = (float) (sp - (double) k);
+                            l = (1.f - w) * (x.L[k] + f * (x.L[k + 1] - x.L[k])); rr = (1.f - w) * (x.R[k] + f * (x.R[k + 1] - x.R[k]));
+                        }
+                    }
+                    if (w > 0.f && proc != nullptr && (size_t) (t0 + i) < proc->size()) { l += w * proc->L[(size_t) (t0 + i)]; rr += w * proc->R[(size_t) (t0 + i)]; }
+                    if (w != target) w = target > w ? jmin (target, w + fadeStep) : jmax (target, w - fadeStep);
                     if (numChannels == 1) buffer.addSample (0, i, 0.5f * (l + rr));
                     else { buffer.addSample (0, i, l); buffer.addSample (1, i, rr); }
                 }
@@ -220,10 +290,29 @@ private:
         store.m.unlock();
         data.swap (next); seenVersion = v;
     }
+    void refreshSet()
+    {
+        const int v = slot.version.load();
+        if (v == seenSet) return;
+        RenderPtr p; if (! slot.tryGet (p)) return;
+        set.swap (p); seenSet = v;   // p (the old set) is normally still held by the slot as `prev`
+    }
+    // Each region's dry<->processed mix. New regions start at their target (no fade on the first block).
+    float& weightFor (ARAPlaybackRegion* r, float target)
+    {
+        for (auto& e : weights) if (e.first == r) return e.second;
+        if (weights.size() < weights.capacity()) { weights.emplace_back (r, target); return weights.back().second; }
+        spare = target; return spare;
+    }
 
     struct ReadAhead final : public TimeSliceThread { ReadAhead() : TimeSliceThread ("AM ARA read-ahead") { startThread (Thread::Priority::high); } };
     SourceStore& store;
     ReadWriteLock& lockRef;
+    RenderSlot& slot;
+    RenderPtr set;
+    int seenSet = -1;
+    std::vector<std::pair<ARAPlaybackRegion*, float>> weights;
+    float fadeStep = 0.002f, spare = 0;
     SharedResourcePointer<ReadAhead> readAhead;
     std::map<ARAAudioSource*, std::unique_ptr<AudioFormatReader>> readers;
     std::map<ARAAudioSource*, SourceStore::Ptr> data;
@@ -249,6 +338,7 @@ public:
 
     ~AmDocumentController() override
     {
+        if (registry().first() == this) fxSlot().publish (nullptr);
         registry().remove (this);
         aliveFlag.reset();
         stopTimer(); debounce.stopTimer();
@@ -260,6 +350,10 @@ public:
     // ------------------------------------------------------------ for the editor (message thread)
     String statusText() { std::lock_guard<std::mutex> g (statusLock); return status; }
     void relearnAll() { AM_LOG (Info) << "re-learn all requested (cache ignored)"; queueSync (true); }
+    // Settings from the debug view (phase 4 replaces it with the Studio UI). Applied on the learner thread, then re-rendered.
+    st::ProjectState stateCopy() { std::lock_guard<std::mutex> g (statusLock); return mirror; }
+    void applyPreset (const std::string& name) { queueEdit ([this, name] { studio.applyPresetNamed (name); }); }
+    void setParam (const std::string& id, double v) { queueEdit ([this, id, v] { studio.set (id, v); }); }
 
 protected:
     // ------------------------------------------------------------ model edits: snapshot the layout, debounce, sync
@@ -267,6 +361,7 @@ protected:
     void didEndEditing (ARADocument* doc) override
     {
         processLock.exitWrite();
+        if (readMusicalContext (doc)) queueEdit ({});   // tempo/key changed: the effects follow
         auto L = buildLayout (doc);
         if (L == lastLayout) return;
         AM_LOG (Debug) << "layout changed: " << L.sessionTracks().size() << " session tracks (" << L.tracks.size() << " sequences)";
@@ -293,13 +388,64 @@ protected:
     void willDestroyAudioSource (ARAAudioSource* s) override { knownSources.erase (s); progressOpen.erase (s); }
 
     // ------------------------------------------------------------ renderers
-    ARAPlaybackRenderer* doCreatePlaybackRenderer() noexcept override { return new AmRenderer (getDocumentController(), store, processLock); }
+    ARAPlaybackRenderer* doCreatePlaybackRenderer() noexcept override { return new AmRenderer (getDocumentController(), store, processLock, slot); }
 
-    // ------------------------------------------------------------ archive (the session state moves here in phase 6)
-    bool doStoreObjectsToStream (ARAOutputStream& out, const ARAStoreObjectsFilter*) noexcept override { return out.writeString ("Auto Malign ARA archive v0"); }
-    bool doRestoreObjectsFromStream (ARAInputStream& in, const ARARestoreObjectsFilter*) noexcept override { in.readString(); return ! in.failed(); }
+    // ------------------------------------------------------------ archive: the session settings (.amsession JSON)
+    // v1 = header + settings JSON. The per-track roles are detected again on load (role editing arrives in phase 4).
+    bool doStoreObjectsToStream (ARAOutputStream& out, const ARAStoreObjectsFilter*) noexcept override
+    {
+        std::string json; { std::lock_guard<std::mutex> g (statusLock); json = st::toJson (mirror); }
+        AM_LOG (Info) << "archive: stored the settings (" << (int) json.size() << " bytes)";
+        return out.writeString (kArchiveV1) && out.writeString (json);
+    }
+    bool doRestoreObjectsFromStream (ARAInputStream& in, const ARARestoreObjectsFilter*) noexcept override
+    {
+        const String head = in.readString();
+        if (in.failed()) return false;
+        if (head != kArchiveV1) { AM_LOG (Info) << "archive: " << head << " (no settings)"; return true; }
+        const String json = in.readString();
+        if (in.failed()) return false;
+        st::ProjectState s;
+        if (! st::fromJson (json.toStdString(), s)) { AM_LOG (Warn) << "archive: settings unreadable, using defaults"; return true; }
+        std::lock_guard<std::mutex> g (statusLock);
+        restored = std::make_unique<st::ProjectState> (s); mirror = s; mirror.tracks.clear();
+        AM_LOG (Info) << "archive: settings restored";
+        return true;
+    }
 
 private:
+    static constexpr const char* kArchiveV1 = "Auto Malign ARA archive v1";
+
+    // Live's tempo map and key (ARA musical context) -> hostBpm/hostKey. True when they changed.
+    bool readMusicalContext (ARADocument* doc)
+    {
+        double bpm = 0; int tonic = -1; bool minor = false, varies = false; int entries = 0, keys = 0;
+        for (auto* c : doc->getMusicalContexts())
+        {
+            const ARA::PlugIn::HostContentReader<ARA::kARAContentTypeTempoEntries> tempo (c);
+            if (tempo && bpm <= 0)
+            {
+                std::vector<std::pair<double, double>> tq;
+                entries = (int) tempo.getEventCount();
+                for (int i = 0; i < entries; ++i) { const auto e = tempo.getDataForEvent (i); tq.push_back ({ e.timePosition, e.quarterPosition }); }
+                bpm = sm::tempoFromEntries (tq, &varies);
+            }
+            const ARA::PlugIn::HostContentReader<ARA::kARAContentTypeKeySignatures> ks (c);
+            if (ks && tonic < 0 && (keys = (int) ks.getEventCount()) > 0)
+            {
+                const auto k = ks.getDataForEvent (0);
+                tonic = sm::pitchClassFromFifths ((int) k.root); minor = sm::minorFromIntervals ((const unsigned char*) k.intervals);
+            }
+        }
+        const String sig = String (bpm, 3) + "|" + String (tonic) + "|" + String ((int) minor);
+        if (sig == lastMusical) return false;
+        lastMusical = sig;
+        AM_LOG (Info) << "Live tempo: " << (bpm > 0 ? String (bpm, 2) + " BPM" : String ("none")) << " (" << entries << " tempo entries" << (varies ? ", tempo changes: using the first" : "")
+                      << "), key signatures: " << keys << (tonic >= 0 ? ", key " + String (st::Key { tonic, minor, 1 }.name()) : String());
+        hostBpm = bpm; hostTonic = tonic; hostMinor = minor;
+        return true;
+    }
+
     // A debounce timer: restarts on every call, fires once 300 ms after the last.
     struct Debounce final : public Timer { std::function<void()> fn; void timerCallback() override { stopTimer(); if (fn) fn(); } } debounce;
 
@@ -406,14 +552,64 @@ private:
     {
         if (force) forceNext = true;
         if (syncQueued.exchange (true)) return;   // the queued one will see the latest layout
-        syncBusy = true;
+        syncBusy = true; ++gBusy;
         worker.addJob ([this]
         {
             syncQueued = false;
             sm::Layout L; { std::lock_guard<std::mutex> g (layoutLock); L = pendingLayout; }
             sync (L, forceNext.exchange (false));
-            syncBusy = syncQueued.load();
+            renderAndPublish();
+            syncBusy = syncQueued.load(); --gBusy;
         });
+    }
+    // A settings edit (or nothing: just re-render), then one render for all edits queued meanwhile.
+    void queueEdit (std::function<void()> edit)
+    {
+        ++gBusy;
+        worker.addJob ([this, edit]
+        {
+            if (edit) edit();
+            mirrorState();
+            if (! renderQueued.exchange (true)) worker.addJob ([this] { renderQueued = false; renderAndPublish(); --gBusy; });   // carries this job's count
+            else --gBusy;
+        });
+    }
+
+    void mirrorState() { std::lock_guard<std::mutex> g (statusLock); mirror = studio.state; }
+
+    // Renders the session (host mode) and publishes it to the renderers, and its extras to the Main track instance.
+    void renderAndPublish()
+    {
+        studio.hostBpm = hostBpm.load(); studio.hostKeyTonic = hostTonic.load(); studio.hostKeyMinor = hostMinor.load();
+        mirrorState();
+        auto set = std::make_shared<RenderSet>();
+        set->rate = cur.rate; set->version = ++renderVersion; set->bypass = studio.state.bypass != 0;
+        String info;
+        if (cur.keys.empty() || studio.length() == 0) info = "processing: nothing to render yet";
+        else
+        {
+            const auto t0 = Time::getMillisecondCounterHiRes();
+            auto R = studio.render (studio.state, st::RenderOptions { true });
+            int processed = 0;
+            for (size_t i = 0; i < cur.keys.size() && i < R.stems.size(); ++i)
+            {
+                RenderSet::Track tr; tr.regions = cur.tracks[i].regions;
+                if (R.stems[i].size() > 0 && cur.ready[i]) { tr.stem = std::make_shared<const st::Stereo> (std::move (R.stems[i])); ++processed; }
+                set->tracks[seqPtr (cur.keys[i])] = std::move (tr);
+            }
+            const bool fx = R.extras.size() > 0 && R.extras.peak() > 1.0e-6f;
+            if (fx) set->extras = std::make_shared<const st::Stereo> (std::move (R.extras));
+            const int ms = (int) (Time::getMillisecondCounterHiRes() - t0);
+            info << "processing: " << (set->bypass ? String ("BYPASS (all dry)") : String (processed) + " processed track(s), the rest dry") << "  |  session FX "
+                 << (fx ? (gFxPlayers.load() == 1 ? "on the Main track device" : gFxPlayers.load() == 0 ? "NOT PLAYING: enable 'Play session FX' on the Main track device"
+                                                                                                       : "playing on " + String (gFxPlayers.load()) + " devices: enable only one")
+                        : String ("none")) << "  |  tempo " << String (studio.bpm(), 1) << " BPM" << (studio.hostBpm > 0 ? " (Live)" : " (detected)") << "  |  render " << ms << " ms";
+            AM_LOG (Info) << "render v" << set->version << ": " << processed << " processed tracks, FX " << (fx ? "yes" : "no") << ", " << ms << " ms" << (set->bypass ? ", bypass" : "");
+        }
+        { std::lock_guard<std::mutex> g (statusLock); renderInfo = info; status = header() + "  |  " + progress + "\n" + renderInfo + "\n" + table; }
+        RenderPtr p = set;
+        slot.publish (p);
+        if (registry().first() == this) fxSlot().publish (std::move (p));
     }
 
     struct Cur { int rate = 0; size_t length = 0; std::vector<std::string> keys, cacheKeys, how; std::vector<bool> ready; std::vector<sm::TrackInfo> tracks; };
@@ -461,6 +657,10 @@ private:
             }
             if (stretched) AM_LOG (Warn) << stretched << " stretched/warped region(s): varispeeded to fit for learning (approximate)";
             studio.setSession (std::move (audio), std::move (states), rate);
+            {
+                std::unique_ptr<st::ProjectState> r; { std::lock_guard<std::mutex> g (statusLock); r = std::move (restored); }
+                if (r != nullptr) { auto keep = studio.state.tracks; studio.state = *r; studio.state.tracks = std::move (keep); studio.history.clear(); AM_LOG (Info) << "settings from the Live set applied"; }
+            }
             std::vector<bool> hit (tracks.size(), false);
             for (size_t i = 0; i < tracks.size(); ++i)
             {
@@ -497,8 +697,8 @@ private:
         publish (L, structural ? (force ? "re-learned all" : "rebuilt") : "updated", Time::getMillisecondCounterHiRes() - t0);
     }
 
-    void setProgress (const String& p) { std::lock_guard<std::mutex> g (statusLock); progress = p; status = header() + "  |  " + p + "\n" + table; }
-    String header() const { return "Auto Malign ARA " + String (kVersion) + "  |  debug view (phase 2: learning; processing comes in phase 3)"; }
+    void setProgress (const String& p) { std::lock_guard<std::mutex> g (statusLock); progress = p; status = header() + "  |  " + p + "\n" + renderInfo + "\n" + table; }
+    String header() const { return "Auto Malign ARA " + String (kVersion) + "  |  debug view (phase 3: processing)"; }
 
     void publish (const sm::Layout& L, const String& what, double ms = 0)
     {
@@ -521,7 +721,7 @@ private:
         AM_LOG (Info) << "sync: " << what << " in " << (int) ms << " ms";
         std::lock_guard<std::mutex> g (statusLock);
         table = t; progress = what + (ms > 0 ? " in " + String ((int) ms) + " ms" : String());
-        status = header() + "  |  " + progress + "\n" + table;
+        status = header() + "  |  " + progress + "\n" + renderInfo + "\n" + table;
     }
 
     // members (the worker is declared last: destroyed first)
@@ -532,7 +732,14 @@ private:
     std::map<std::string, int> contentRev, readGen;
     sm::Layout lastLayout, pendingLayout;
     std::mutex layoutLock, statusLock;
-    String status = header() + "  |  waiting for clips", progress, table;
+    String status = header() + "  |  waiting for clips", progress, table, renderInfo, lastMusical;
+    st::ProjectState mirror;                          // the settings, for the editor and the archive (statusLock)
+    std::unique_ptr<st::ProjectState> restored;       // from the archive, applied at the next rebuild (statusLock)
+    std::atomic<double> hostBpm { 0 };
+    std::atomic<int> hostTonic { -1 };
+    std::atomic<bool> hostMinor { false }, renderQueued { false };
+    int renderVersion = 0;                            // worker thread only
+    RenderSlot slot;
     std::atomic<int> readsPending { 0 };
     std::atomic<bool> syncQueued { false }, syncBusy { false }, forceNext { false };
     st::Studio studio;   // worker thread only
@@ -546,8 +753,19 @@ class AmProcessor final : public AudioProcessor, public AudioProcessorARAExtensi
 {
 public:
     AmProcessor() : AudioProcessor (BusesProperties().withInput ("Input", AudioChannelSet::stereo(), true).withOutput ("Output", AudioChannelSet::stereo(), true)) { initLog(); }
+    ~AmProcessor() override { setFx (false); }
 
     bool isAra() const { return isPlaybackRenderer() || isEditorRenderer() || isEditorView(); }
+
+    // ------------------------------------------------------------ the session FX (plain instance on the Main track)
+    bool sessionFx() const { return fxOn.load(); }
+    void setSessionFx (bool on) { fxUserSet = true; setFx (on); AM_LOG (Info) << "session FX " << (on ? "on" : "off") << " on the device on track '" << trackName << "'"; }
+    void updateTrackProperties (const TrackProperties& p) override
+    {
+        trackName = p.name;
+        if (! fxUserSet && ! isAra() && (p.name.equalsIgnoreCase ("Main") || p.name.equalsIgnoreCase ("Master")))
+        { setFx (true); AM_LOG (Info) << "session FX on: this device is on the '" << p.name << "' track"; }
+    }
 
     void prepareToPlay (double sr, int block) override
     {
@@ -563,8 +781,9 @@ public:
     void processBlock (AudioBuffer<float>& buffer, MidiBuffer&) override
     {
         ScopedNoDenormals nd;
-        if (isPlaybackRenderer()) processBlockForARA (buffer, isRealtime(), getPlayHead());
-        // a plain instance (the track device, or the master): the input passes through
+        if (isPlaybackRenderer()) { processBlockForARA (buffer, isRealtime(), getPlayHead()); return; }
+        // a plain instance (the track device, or the Main track): the input passes through, plus the session FX if enabled
+        if (fxOn.load()) playFx (buffer);
     }
     using AudioProcessor::processBlock;
 
@@ -577,10 +796,40 @@ public:
     void setCurrentProgram (int) override {}
     const String getProgramName (int) override { return {}; }
     void changeProgramName (int, const String&) override {}
-    void getStateInformation (MemoryBlock&) override {}
-    void setStateInformation (const void*, int) override {}
+    void getStateInformation (MemoryBlock& m) override { MemoryOutputStream o (m, false); o.writeString ("amara1"); o.writeBool (fxOn.load()); o.writeBool (fxUserSet); }
+    void setStateInformation (const void* d, int n) override
+    {
+        MemoryInputStream in (d, (size_t) n, false);
+        if (in.readString() != "amara1") return;
+        const bool on = in.readBool(), user = in.readBool();
+        setFx (on); fxUserSet = user;
+    }
     bool hasEditor() const override { return true; }
     AudioProcessorEditor* createEditor() override;
+
+private:
+    void setFx (bool on) { if (fxOn.exchange (on) != on) gFxPlayers += on ? 1 : -1; }
+    void playFx (AudioBuffer<float>& buffer)
+    {
+        if (isNonRealtime()) waitForSessionOffline();
+        if (const int v = fxSlot().version.load(); v != fxSeen) { RenderPtr p; if (fxSlot().tryGet (p)) { fxSet.swap (p); fxSeen = v; } }
+        if (fxSet == nullptr || fxSet->bypass || fxSet->extras == nullptr || std::abs (fxSet->rate - getSampleRate()) > 0.5) return;
+        auto* ph = getPlayHead(); if (ph == nullptr) return;
+        const auto pos = ph->getPosition(); if (! pos || ! pos->getIsPlaying()) return;
+        const int64 t0 = pos->getTimeInSamples().orFallback (-1); if (t0 < 0) return;
+        const auto& x = *fxSet->extras; const int n = buffer.getNumSamples(), ch = buffer.getNumChannels();
+        for (int i = 0; i < n; ++i)
+        {
+            const size_t k = (size_t) (t0 + i); if (k >= x.size()) break;
+            if (ch == 1) buffer.addSample (0, i, 0.5f * (x.L[k] + x.R[k]));
+            else { buffer.addSample (0, i, x.L[k]); buffer.addSample (1, i, x.R[k]); }
+        }
+    }
+    std::atomic<bool> fxOn { false };
+    bool fxUserSet = false;
+    String trackName;
+    RenderPtr fxSet;
+    int fxSeen = -1;
 };
 
 //==============================================================================
@@ -597,6 +846,15 @@ public:
             addAndMakeVisible (*t);
         }
         for (auto* b : { &relearn, &openCache, &openLog, &copyLog }) addAndMakeVisible (*b);
+        // phase-3 test controls (the Studio UI replaces them in phase 4)
+        presetBox.setTextWhenNothingSelected ("Preset...");
+        for (int i = 0; i < (int) st::presets().size(); ++i) presetBox.addItem (st::presets()[(size_t) i].name, i + 1);
+        presetBox.onChange = [this] { const int i = presetBox.getSelectedItemIndex(); if (i < 0) return; if (auto* d = registry().first()) d->applyPreset (st::presets()[(size_t) i].name); presetBox.setSelectedId (0, dontSendNotification); };
+        addAndMakeVisible (presetBox);
+        auto bindToggle = [this] (ToggleButton& b, const char* id) { b.onClick = [&b, id] { if (auto* d = registry().first()) d->setParam (id, b.getToggleState() ? 1.0 : 0.0); }; addAndMakeVisible (b); };
+        bindToggle (bypass, "bypass"); bindToggle (doubles, "doublesOn"); bindToggle (pocket, "pocketOn");
+        fxHere.onClick = [this] { proc.setSessionFx (fxHere.getToggleState()); };
+        if (! proc.isAra()) addAndMakeVisible (fxHere);
         relearn.onClick   = [] { if (auto* d = registry().first()) d->relearnAll(); };
         openCache.onClick = [] { cacheDir().revealToUser(); };
         openLog.onClick   = [] { logDir().getChildFile ("ara-log.txt").startAsProcess(); };
@@ -614,6 +872,11 @@ public:
         auto top = r.removeFromTop (28);
         for (auto* b : { &relearn, &openCache, &openLog, &copyLog }) { b->setBounds (top.removeFromLeft (140)); top.removeFromLeft (6); }
         r.removeFromTop (6);
+        auto row = r.removeFromTop (28);
+        presetBox.setBounds (row.removeFromLeft (260)); row.removeFromLeft (10);
+        for (auto* b : { &bypass, &doubles, &pocket }) { b->setBounds (row.removeFromLeft (120)); row.removeFromLeft (4); }
+        fxHere.setBounds (row.removeFromLeft (300));
+        r.removeFromTop (6);
         table.setBounds (r.removeFromTop (r.getHeight() * 2 / 5));
         r.removeFromTop (6);
         logView.setBounds (r);
@@ -628,6 +891,15 @@ private:
         const String s = where + (d != nullptr ? d->statusText()
                                                : String ("No clips yet. In Live 13 (Arrangement): select an audio clip, open Clip View, and choose Auto Malign ARA in its ARA slot. Do this for every clip that should be in the session."));
         if (s != shownStatus) { shownStatus = s; table.setText (s, false); }
+        if (d != nullptr)
+        {
+            const auto ps = d->stateCopy();
+            bypass.setToggleState (ps.bypass != 0, dontSendNotification);
+            doubles.setToggleState (ps.doublesOn != 0, dontSendNotification);
+            pocket.setToggleState (ps.pocketOn != 0, dontSendNotification);
+        }
+        fxHere.setToggleState (proc.sessionFx(), dontSendNotification);
+        fxHere.setButtonText ("Play session FX here (Main track)" + String (gFxPlayers.load() > 1 ? "  [" + String (gFxPlayers.load()) + " devices on!]" : String()));
         std::vector<std::string> lines;
         serial = st::Log::get().since (serial, lines);
         if (! lines.empty())
@@ -642,6 +914,8 @@ private:
     AmProcessor& proc;
     TextEditor table, logView;
     TextButton relearn { "Re-learn all" }, openCache { "Open cache folder" }, openLog { "Open log file" }, copyLog { "Copy log" };
+    ComboBox presetBox;
+    ToggleButton bypass { "Bypass (A/B)" }, doubles { "Doubles" }, pocket { "Pocket" }, fxHere { "Play session FX here (Main track)" };
     String shownStatus;
     long serial = 0;
 };

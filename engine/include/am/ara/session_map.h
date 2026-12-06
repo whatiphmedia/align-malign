@@ -153,4 +153,30 @@ inline bool loadFrames(const std::string& path, TrackLearn& L) {
     std::fclose(f); if (ok) L = std::move(t); return ok;
 }
 
+
+// ------------------------------------------------------------ phase 3: playback of the processed session
+// A region plays its track's processed stem only if the render was made with the region where it is now.
+inline bool samePlacement(const RegionInfo& r, const std::string& id, double srcStart, double srcDur, double playStart, double playDur) {
+    const double e = 1e-7;
+    return r.sourceId == id && std::abs(r.srcStart - srcStart) < e && std::abs(r.srcDur - srcDur) < e
+        && std::abs(r.playStart - playStart) < e && std::abs(r.playDur - playDur) < e;
+}
+inline bool renderedHere(const std::vector<RegionInfo>& rendered, const std::string& id, double srcStart, double srcDur, double playStart, double playDur) {
+    for (auto& r : rendered) if (samePlacement(r, id, srcStart, srcDur, playStart, playDur)) return true;
+    return false;
+}
+// The host's tempo map: (seconds, quarter position) entries -> the first segment's BPM; *varies when later segments differ by > 0.05 BPM.
+inline double tempoFromEntries(const std::vector<std::pair<double, double>>& tq, bool* varies = nullptr) {
+    if (varies) *varies = false;
+    double first = 0;
+    for (size_t i = 1; i < tq.size(); ++i) {
+        const double dt = tq[i].first - tq[i - 1].first, dq = tq[i].second - tq[i - 1].second; if (dt <= 0 || dq <= 0) continue;
+        const double b = 60.0 * dq / dt;
+        if (first <= 0) first = b; else if (varies && std::abs(b - first) > 0.05) *varies = true;
+    }
+    return first;
+}
+// An ARA key signature (root on the circle of fifths, C = 0, G = 1, F = -1; 12 interval flags from the root) -> pitch class + minor.
+inline int pitchClassFromFifths(int root) { return ((root * 7) % 12 + 12) % 12; }
+inline bool minorFromIntervals(const unsigned char* iv) { return iv && iv[3] && !iv[4]; }
 } // namespace am::ara

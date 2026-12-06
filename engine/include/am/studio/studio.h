@@ -18,7 +18,11 @@ struct RenderResult {
     Stereo mix, original;                       // processed mix, and the untouched stems summed (A/B)
     std::vector<Stereo> stems;                  // each track after its processing (dry)
     std::vector<std::pair<std::string, Stereo>> layers;   // effect layers and native returns
+    Stereo extras;                              // everything in the mix that is not a stem: effects, returns, throws, side
 };
+// hostMode (ARA): the host mixes the tracks. Only tracks whose audio differs from dry get a stem (others stay empty),
+// `extras` is filled, and mix/original/layers are skipped (they are big copies the host does not need).
+struct RenderOptions { bool hostMode = false; };
 
 class Studio {
 public:
@@ -27,13 +31,17 @@ public:
     std::vector<TrackLearn> learned;
     TrackLearn vocalsLearned;                   // the vocal stack together (phrases, gaps, notes)
     double learnedBpm = 120; Key learnedKey;
+    double hostBpm = 0;                         // the host's tempo (ARA musical context); 0 = none. Order: user > host > learned
     ProjectState state;
     UndoStack<ProjectState> history;
     LearnSettings learnSettings;
 
     size_t length() const { return audio.empty() ? 0 : audio[0].size(); }
-    double bpm() const { return state.bpm > 0 ? state.bpm : learnedBpm; }
-    Key key() const { return state.keyTonic >= 0 ? Key{ state.keyTonic, state.keyMinor != 0, 1 } : learnedKey; }
+    double bpm() const { return tempoFor(state); }
+    double tempoFor(const ProjectState& s) const { return s.bpm > 0 ? s.bpm : hostBpm > 0 ? hostBpm : learnedBpm; }
+    int hostKeyTonic = -1; bool hostKeyMinor = false;   // the host's key signature (ARA); -1 = none. Order as for the tempo
+    Key key() const { return keyFor(state); }
+    Key keyFor(const ProjectState& s) const { return s.keyTonic >= 0 ? Key{ s.keyTonic, s.keyMinor != 0, 1 } : hostKeyTonic >= 0 ? Key{ hostKeyTonic, hostKeyMinor, 1 } : learnedKey; }
 
     // ------------------------------------------------------------ loading
     bool loadFiles(const std::vector<std::string>& paths) {
@@ -147,20 +155,28 @@ public:
     RenderResult render() { return render(state); }
     // Renders from a snapshot of the state, so an app can keep editing `state` on its UI thread while a worker renders.
     // (Caches and learned data are only touched by the thread that renders/learns.)
-    RenderResult render(const ProjectState& snap) {
-        RenderResult R; const size_t n = length(); const ProjectState& s = snap;
+    RenderResult render(const ProjectState& snap, RenderOptions opt = {}) {
+        RenderResult R; const size_t n = length(); const ProjectState& s = snap; const bool host = opt.hostMode;
         if (cache_.size() > 64) cache_.clear();
-        R.mix = Stereo(n); R.original = Stereo(n); R.stems.assign(audio.size(), Stereo(n));
+        R.stems.assign(audio.size(), Stereo(host ? 0 : n));
         bool anySolo = false; for (auto& t : s.tracks) anySolo |= t.solo;
         auto audible = [&](size_t i) { return !s.tracks[i].mute && (!anySolo || s.tracks[i].solo); };
-        for (size_t i = 0; i < audio.size(); ++i) if (audible(i)) R.original.add(audio[i]);
-        const float master = (float)dbToGain(s.masterDb); R.original.scale(master);
+        const float master = (float)dbToGain(s.masterDb);
+        if (!host) { R.mix = Stereo(n); R.original = Stereo(n); for (size_t i = 0; i < audio.size(); ++i) if (audible(i)) R.original.add(audio[i]); R.original.scale(master); }
         if (s.bypass) { R.mix = R.original; return R; }
+        R.extras = Stereo(n);
         Stereo side(n);   // side-only content (L = +, R = -)
+        auto gains = [&](size_t i, float& gl, float& gr) { const auto& t = s.tracks[i]; const double g = dbToGain(t.gainDb); gl = (float)(g * std::min(1.0, 1.0 - t.pan)); gr = (float)(g * std::min(1.0, 1.0 + t.pan)); };
+        // in host mode only these tracks get a stem: the rest are the dry audio (with gain/pan, added on the fly)
+        auto processed = [&](size_t i) { const auto& t = s.tracks[i];
+            return (s.doublesOn && t.role == TrackState::Double && t.ref >= 0 && t.ref < (int)audio.size()) || (s.pocketOn && t.role == TrackState::Beat); };
+        auto addTrack = [&](Stereo& dst, size_t i, float g = 1.f) {
+            if (R.stems[i].size()) { dst.add(R.stems[i], g); return; }
+            float gl, gr; gains(i, gl, gr); const auto& x = audio[i]; for (size_t k = 0; k < n; ++k) { dst.L[k] += x.L[k] * gl * g; dst.R[k] += x.R[k] * gr * g; } };
         // tracks with gain/pan
         for (size_t i = 0; i < audio.size(); ++i) {
-            const auto& t = s.tracks[i]; if (!audible(i)) continue;
-            Stereo x = audio[i]; const float g = (float)dbToGain(t.gainDb), gl = (float)(g * std::min(1.0, 1.0 - t.pan)), gr = (float)(g * std::min(1.0, 1.0 + t.pan));
+            if (!audible(i) || (host && !processed(i))) continue;
+            Stereo x = audio[i]; float gl, gr; gains(i, gl, gr);
             for (size_t k = 0; k < n; ++k) { x.L[k] *= gl; x.R[k] *= gr; }
             R.stems[i] = std::move(x);
         }
@@ -183,11 +199,11 @@ public:
         // sums
         Stereo vocals(n), beat(n), revIn(n), dlyIn(n);
         for (size_t i = 0; i < audio.size(); ++i) {
-            if (!audible(i)) continue; const auto& t = s.tracks[i]; const auto& x = R.stems[i];
-            if (t.role == TrackState::Lead || t.role == TrackState::Double || t.role == TrackState::Other) vocals.add(x);
-            if (t.role == TrackState::Beat) beat.add(x);
-            if (t.sendRevDb > -100) revIn.add(x, (float)dbToGain(t.sendRevDb));
-            if (t.sendDlyDb > -100) dlyIn.add(x, (float)dbToGain(t.sendDlyDb));
+            if (!audible(i)) continue; const auto& t = s.tracks[i];
+            if (t.role == TrackState::Lead || t.role == TrackState::Double || t.role == TrackState::Other) addTrack(vocals, i);
+            if (t.role == TrackState::Beat) addTrack(beat, i);
+            if (t.sendRevDb > -100) addTrack(revIn, i, (float)dbToGain(t.sendRevDb));
+            if (t.sendDlyDb > -100) addTrack(dlyIn, i, (float)dbToGain(t.sendDlyDb));
         }
         for (size_t k = 0; k < n; ++k) { vocals.L[k] += side.L[k]; vocals.R[k] -= side.L[k]; }
         rederiveIfNeeded(s); const auto& VL = vocalsLearned; const auto singing = singingGate(VL, n);
@@ -196,41 +212,43 @@ public:
             PocketSettings ps; ps.amount = s.pocketAmount; ps.attackMs = s.pocketAttackMs; ps.releaseMs = s.pocketReleaseMs; auto pb = pocketFx(beat, vocals, ps, sr);
             for (size_t i = 0; i < audio.size(); ++i) if (audible(i) && s.tracks[i].role == TrackState::Beat) R.stems[i] = Stereo(n);
             for (size_t i = 0; i < audio.size(); ++i) if (audible(i) && s.tracks[i].role == TrackState::Beat) { R.stems[i] = pb; break; }
-            R.layers.push_back({ "Phase pocket (beat)", pb });
+            if (!host) R.layers.push_back({ "Phase pocket (beat)", pb });
         }
         // producer effects on the vocal source
         Stereo fxSum(n);
-        const Stereo src = (s.fxSource >= 0 && s.fxSource < (int)audio.size()) ? R.stems[(size_t)s.fxSource] : vocals;
+        Stereo src; if (s.fxSource >= 0 && s.fxSource < (int)audio.size()) { src = Stereo(n); addTrack(src, (size_t)s.fxSource); } else src = vocals;
         rederiveIfNeeded(s);
         TriggerSettings trig; trig.minPhraseS = s.trigMinPhraseS; trig.minEntranceDb = s.trigMinEntranceDb; trig.sustainedOnly = s.trigSustainedOnly; trig.everyN = s.trigEveryN; trig.probability = s.trigProbability; trig.dynamics = s.trigDynamics;
         const TrackLearn SL = applyTriggers((s.fxSource >= 0 && s.fxSource < (int)learned.size()) ? learned[(size_t)s.fxSource] : vocalsLearned, trig);
         const TrackLearn VT = applyTriggers(vocalsLearned, trig);
-        auto addLayer = [&](const std::string& name, Stereo y) { fxSum.add(y); R.layers.push_back({ name, std::move(y) }); };
+        auto addLayer = [&](const std::string& name, Stereo y) { fxSum.add(y); if (!host) R.layers.push_back({ name, std::move(y) }); };
         if (s.freezeOn) { FreezeSettings f; f.gapsOnly = s.freezeGaps; f.level = s.freezeLevel; addLayer("Freeze", freezeFx(src, SL, f)); }
         if (s.shimmerOn) { ShimmerSettings h; h.semitones = s.shimSemis; h.formant = s.shimFormant; h.tiltDbOct = s.shimTilt; h.breath = s.shimBreath; h.insideOut = s.shimInsideOut; h.level = s.shimLevel; addLayer("Shimmer", shimmerFx(src, h, sr)); }
-        if (s.rollOn) addLayer("Roll", rollFx(src, SL, rollSettings(s), s.bpm > 0 ? s.bpm : learnedBpm, sr));
+        if (s.rollOn) addLayer("Roll", rollFx(src, SL, rollSettings(s), tempoFor(s), sr));
         if (s.rrOn) { ReverseReverbSettings rr; rr.sourceS = s.rrSourceS; rr.maxPreS = s.rrMaxPreS; rr.level = s.rrLevel; rr.decayS = s.rrDecayS; rr.landMs = s.rrLandMs; rr.shape = s.rrShape;
-            if (s.rrSwellSync) rr.maxPreS = 4.0 / divFromIndex(s.rrSwellDiv) * 60.0 / (s.bpm > 0 ? s.bpm : learnedBpm);
+            if (s.rrSwellSync) rr.maxPreS = 4.0 / divFromIndex(s.rrSwellDiv) * 60.0 / (tempoFor(s));
             addLayer("Reverse reverb", reverseReverbFx(src, SL, rr, sr)); }
-        if (s.responseOn) { ResponseSettings rs; rs.kind = (ResponseSettings::Kind)s.responseKind; rs.level = s.responseLevel; rs.attackMs = s.responseAttackMs; rs.releaseS = s.responseReleaseS; rs.bleed = s.responseBleed; rs.bleedDuckDb = s.responseDuckDb; addLayer("Call and response", responseFx(src, SL, rs, s.bpm > 0 ? s.bpm : learnedBpm, sr)); }
+        if (s.responseOn) { ResponseSettings rs; rs.kind = (ResponseSettings::Kind)s.responseKind; rs.level = s.responseLevel; rs.attackMs = s.responseAttackMs; rs.releaseS = s.responseReleaseS; rs.bleed = s.responseBleed; rs.bleedDuckDb = s.responseDuckDb; addLayer("Call and response", responseFx(src, SL, rs, tempoFor(s), sr)); }
         if (s.ghostOn) addLayer("Ghost notes", ghostNotes(src, SL, s));
         revIn.add(fxSum, (float)dbToGain(s.fxSendRevDb));
         // native returns
         Stereo rev = reverb(s).process(revIn); rev.scale((float)dbToGain(s.revLevelDb));
         if (s.gapReverbOn) for (size_t k = 0; k < n; ++k) { const float d = (float)(1 - s.gapDuck * singing[k]); rev.L[k] *= d; rev.R[k] *= d; }
         DelaySettings ds; ds.time = { true, divFromIndex(s.dlyDiv), false, s.dlyDotted > 0.5 }; ds.feedback = s.dlyFeedback;
-        const double tempo = s.bpm > 0 ? s.bpm : learnedBpm;
+        const double tempo = tempoFor(s);
         Stereo dly = delayFx(dlyIn, ds, tempo, sr); dly.scale((float)dbToGain(s.dlyLevelDb));
-        if (revIn.energy() > 0) R.layers.push_back({ "Reverb return", rev });
-        if (dlyIn.energy() > 0) R.layers.push_back({ "Delay return", dly });
+        if (!host && revIn.energy() > 0) R.layers.push_back({ "Reverb return", rev });
+        if (!host && dlyIn.energy() > 0) R.layers.push_back({ "Delay return", dly });
         if (s.throwsOn) {
             ThrowSettings ts; ts.delay.time = { true, divFromIndex(s.throwDiv), false, s.throwDotted > 0.5 }; ts.delay.feedback = s.throwFeedback; ts.level = s.throwLevel; ts.falloff = (ThrowSettings::Falloff)s.throwFalloff; ts.fadeS = s.throwFadeS; ts.darken = s.throwDarken > 0.5;
-            Stereo th = throwsFx(vocals, VT, ts, tempo, sr); R.layers.push_back({ "Delay throws", th }); R.mix.add(th);
+            Stereo th = throwsFx(vocals, VT, ts, tempo, sr); R.extras.add(th); if (!host) R.layers.push_back({ "Delay throws", std::move(th) });
         }
+        for (size_t k = 0; k < n; ++k) { R.extras.L[k] += side.L[k]; R.extras.R[k] -= side.L[k]; }
+        R.extras.add(fxSum); R.extras.add(rev); R.extras.add(dly);
+        if (host) { AM_LOG(Debug) << "rendered (host) " << n / (double)sr << " s, extras peak " << gainToDb(R.extras.peak()) << " dBFS"; return R; }
         // mix
         for (size_t i = 0; i < audio.size(); ++i) if (audible(i)) R.mix.add(R.stems[i]);
-        for (size_t k = 0; k < n; ++k) { R.mix.L[k] += side.L[k]; R.mix.R[k] -= side.L[k]; }
-        R.mix.add(fxSum); R.mix.add(rev); R.mix.add(dly); R.mix.scale(master);
+        R.mix.add(R.extras); R.mix.scale(master);
         AM_LOG(Debug) << "rendered " << n / (double)sr << " s, " << R.layers.size() << " layers, peak " << gainToDb(R.mix.peak()) << " dBFS";
         return R;
     }
@@ -347,7 +365,7 @@ private:
         PhantomNotes pn; pn.prepare(sr); PhantomParams p; p.huggins = false; p.assist = (float)s.ghostAssist; p.drive = (float)s.ghostDrive; p.constant = true; p.attackMs = 60; p.releaseMs = 1200; pn.setParams(p);
         size_t notes = 0;
         if (s.ghostFromKey) {
-            const Key k = s.keyTonic >= 0 ? Key{ s.keyTonic, s.keyMinor != 0, 1 } : learnedKey; const int root = 60 + k.tonic; for (int iv : { 0, k.minor ? 3 : 4, 7 }) { pn.noteOn(root + iv, 0.8f, 0); ++notes; }
+            const Key k = keyFor(s); const int root = 60 + k.tonic; for (int iv : { 0, k.minor ? 3 : 4, 7 }) { pn.noteOn(root + iv, 0.8f, 0); ++notes; }
         } else for (auto& nt : SL.notes) { const int m = nt.midi + (int)std::lround(s.ghostRegister); pn.noteOn(m, nt.vel, (int64_t)nt.start); pn.noteOff(m, (int64_t)(nt.start + nt.len)); ++notes; }
         Stereo y = src; const int B = 512;
         for (size_t pos = 0; pos < y.size(); pos += B) pn.process(y.L.data() + pos, y.R.data() + pos, nullptr, nullptr, (int)std::min<size_t>(B, y.size() - pos));

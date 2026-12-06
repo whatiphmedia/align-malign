@@ -116,6 +116,27 @@ int main() {
         check(y.size() == (size_t)(44100 * 120) && 120 / s > 150, "resample: faster than 150x realtime per channel");
     }
 
+    // phase 3: placement matching, host tempo map, key signature
+    {
+        const ara::RegionInfo r{ "A", "441000@44100", 2.0, 3.0, 5.0, 3.0 };
+        check(ara::samePlacement(r, "A", 2.0, 3.0, 5.0, 3.0) && ara::samePlacement(r, "A", 2.0 + 5e-8, 3.0, 5.0 - 5e-8, 3.0 + 5e-8), "placement: same region, within 1e-7");
+        check(!ara::samePlacement(r, "A", 2.0, 3.0, 5.0 + 2e-7, 3.0), "placement: a moved playStart differs");
+        const std::vector<ara::RegionInfo> rendered = { { "B", "x", 0, 4, 1, 4 }, r };
+        check(ara::renderedHere(rendered, "A", 2.0, 3.0, 5.0, 3.0) && ara::renderedHere(rendered, "B", 0, 4, 1, 4), "rendered here: found among several rendered regions");
+        check(!ara::renderedHere(rendered, "A", 2.0, 3.0, 5.5, 3.0) && !ara::renderedHere(rendered, "C", 2.0, 3.0, 5.0, 3.0) && !ara::renderedHere(rendered, "A", 2.5, 3.0, 5.0, 3.0)
+              && !ara::renderedHere({}, "A", 2.0, 3.0, 5.0, 3.0), "rendered here: moved playStart, different source or different srcStart is not a match");
+        bool varies = true;
+        check(std::abs(ara::tempoFromEntries({ { 0, 0 }, { 2, 4 }, { 4, 8 }, { 10, 20 } }, &varies) - 120) < 1e-9 && !varies, "tempo map: constant 120 BPM, no variation");
+        check(std::abs(ara::tempoFromEntries({ { 0, 0 }, { 2, 4 }, { 4, 8 } }, nullptr) - 120) < 1e-9, "tempo map: works without the varies flag");
+        varies = false;   // 120 BPM for 2 s (4 quarters), then 60 BPM (2 quarters in 2 s)
+        check(std::abs(ara::tempoFromEntries({ { 0, 0 }, { 2, 4 }, { 4, 6 } }, &varies) - 120) < 1e-9 && varies, "tempo map: a change reports the first segment's BPM and varies");
+        varies = true;
+        check(ara::tempoFromEntries({}, &varies) == 0 && !varies && ara::tempoFromEntries({ { 0, 0 } }, &varies) == 0 && !varies, "tempo map: empty or one entry gives 0");
+        check(ara::pitchClassFromFifths(0) == 0 && ara::pitchClassFromFifths(1) == 7 && ara::pitchClassFromFifths(-1) == 5 && ara::pitchClassFromFifths(2) == 2 && ara::pitchClassFromFifths(-3) == 3, "key: fifths -> pitch class (C, G, F, D, Eb)");
+        const unsigned char minor[12] = { 1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0 }, major[12] = { 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1 };
+        check(ara::minorFromIntervals(minor) && !ara::minorFromIntervals(major) && !ara::minorFromIntervals(nullptr), "key: minor third without a major third means minor");
+    }
+
     std::printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

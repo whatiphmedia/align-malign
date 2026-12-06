@@ -43,7 +43,7 @@ jobs:
         continue-on-error: true
         run: cmake --build build --config Release --parallel --target AMAraProbe_VST3
 
-      - name: Build Auto Malign ARA (phase 2; allowed to fail without blocking the release)
+      - name: Build Auto Malign ARA (phase 3; allowed to fail without blocking the release)
         id: araplugin
         continue-on-error: true
         run: cmake --build build --config Release --parallel --target AutoMalignARA_VST3
