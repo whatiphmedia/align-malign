@@ -205,6 +205,17 @@ int main() {
         pk2.keyTonic = 2; pk2.keyMinor = 1; bool k3 = o.keyFor(pk2).tonic == 2 && o.keyFor(pk2).minor; pk2.keyTonic = 0; bool k4 = o.keyFor(pk2).tonic == 0;
         check(k1 && k2 && k3 && k4, "key: user (tonic 0 counts), then host, then learned");
     }
+    {   // role name tags: [double] goes to the tagged lead; [harmony] stays a vocal; [beat] is a beat
+        using am::studio::Studio; using am::studio::TrackState;
+        check(Studio::roleTag("13-Audio [lead]") == TrackState::Lead && Studio::roleTag("16 [Double R]") == TrackState::Double && Studio::roleTag("15 [harmony]") == TrackState::Other
+              && Studio::roleTag("melo [beat]") == TrackState::Beat && Studio::roleTag("verb [return]") == TrackState::Return && Studio::roleTag("plain") == -1, "roles: name tags parse");
+        const int sr2 = 22050; const std::vector<std::pair<double, double>> ph2 { { 0.2, 1.3 }, { 1.6, 2.8 } }; const auto v1 = voice(sr2, 3.0, ph2, 220, 0, 1), v2 = voice(sr2, 3.0, ph2, 220, 0.02, 2), v3 = voice(sr2, 3.0, ph2, 330, 0, 3);
+        std::vector<am::studio::Stereo> au { v1, v3, v2, v2 }; std::vector<TrackState> ts(4);
+        ts[0].name = "13 [lead]"; ts[1].name = "15 [harmony]"; ts[2].name = "16 [double]"; ts[3].name = "17 [double]";
+        Studio S; S.setSession(au, ts, sr2); S.learnMissing();
+        const auto& T = S.state.tracks;
+        check(T[0].role == TrackState::Lead && T[1].role == TrackState::Other && T[2].role == TrackState::Double && T[2].ref == 0 && T[3].ref == 0, "roles: tagged doubles attach to the tagged lead");
+    }
     std::printf(fails ? "%d FAILED\n" : "all checks passed\n", fails);
     return fails ? 1 : 0;
 }

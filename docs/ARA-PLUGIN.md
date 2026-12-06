@@ -1,4 +1,4 @@
-# Auto Malign ARA 0.1.4 (ARA phase 3: processing + playback)
+# Auto Malign ARA 0.1.5 (ARA phase 3: processing + playback)
 
 What it does now: learns every clip that uses it, as one session, and **plays the processed session**. Clips on Double tracks play flam-fixed and split. With Pocket on, Beat tracks play pocketed. Other clips play dry, resampled to the set's rate. The session effects (reverb, delay, throws, freeze...) play on the Main track device.
 
@@ -15,6 +15,12 @@ Copy `Auto Malign ARA.vst3` to `C:\Program Files\Common Files\VST3\`, then resca
 - All clips with Auto Malign ARA in one set form **one session**, across tracks.
 - Turn on **Play session FX here** on exactly one device. The status line warns when more than one plays.
 - Don't also put the normal **Auto Malign** VST3 on those tracks.
+
+## Roles: name tags (until the phase-4 groups UI)
+Add a tag to the **Live track name**: `[lead]`, `[double]`, `[harmony]`, `[beat]`, `[return]`. Tags override the guess.
+- A `[double]` is attached to the `[lead]` it shares the most notes with.
+- `[return]` = a printed effect track (reverb/delay WAV): left untouched.
+- Untagged tracks keep the automatic guess.
 
 ## Controls in the debug window (until the phase-4 UI)
 - **Preset...**: applies a Studio preset.
