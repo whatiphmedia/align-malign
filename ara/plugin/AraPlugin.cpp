@@ -580,7 +580,7 @@ public:
 class AmEditor final : public AudioProcessorEditor, public AudioProcessorEditorARAExtension, private Timer
 {
 public:
-    explicit AmEditor (AmProcessor& p) : AudioProcessorEditor (&p), AudioProcessorEditorARAExtension (&p)
+    explicit AmEditor (AmProcessor& p) : AudioProcessorEditor (&p), AudioProcessorEditorARAExtension (&p), proc (p)
     {
         for (auto* t : { &table, &logView })
         {
@@ -615,7 +615,10 @@ private:
     void timerCallback() override
     {
         auto* d = registry().first();
-        const String s = d != nullptr ? d->statusText() : String ("No ARA document yet. In Live 13: put Auto Malign ARA on a track with audio clips in the Arrangement.");
+        const String where = proc.isAra() ? "This window: a clip (ARA). It feeds the session.\n"
+                                          : "This window: a track device (pass-through; it does not learn or process clips). Clips join the session through Clip View > ARA.\n";
+        const String s = where + (d != nullptr ? d->statusText()
+                                               : String ("No clips yet. In Live 13 (Arrangement): select an audio clip, open Clip View, and choose Auto Malign ARA in its ARA slot. Do this for every clip that should be in the session."));
         if (s != shownStatus) { shownStatus = s; table.setText (s, false); }
         std::vector<std::string> lines;
         serial = st::Log::get().since (serial, lines);
@@ -628,6 +631,7 @@ private:
         }
     }
 
+    AmProcessor& proc;
     TextEditor table, logView;
     TextButton relearn { "Re-learn all" }, openCache { "Open cache folder" }, openLog { "Open log file" }, copyLog { "Copy log" };
     String shownStatus;
