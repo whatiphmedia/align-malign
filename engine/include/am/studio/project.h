@@ -31,9 +31,12 @@ struct ProjectState {
     int keyTonic = -1, keyMinor = 0;       // -1 = learned
     // Mixing
     int doublesOn = 1; double flamAmount = 1.0, agreement = 1.0, diffWidth = 1.6; int diffSideOnly = 0;
+    int doublesKeepPan = 1;   // 1: a double's common part stays where the double sits; 0: in the centre (tight, one voice)
+    int levelMode = 1;        // after processing: 1 = balance as recorded (each vocal-group source's share and the group's sum
+                              // level restored), 0 = each source keeps its own level, -1 = off
     int throwsOn = 0; double throwDiv = 3, throwDotted = 1, throwFeedback = 0.5, throwLevel = 0.9; int throwFalloff = 0, throwDarken = 1; double throwFadeS = 0.15;
     int gapReverbOn = 0; double gapDuck = 0.85;
-    int pocketOn = 0; double pocketAmount = 0.6, pocketAttackMs = 80, pocketReleaseMs = 350;
+    int pocketOn = 0; double pocketAmount = 0.5, pocketAttackMs = 80, pocketReleaseMs = 350;
     // Producer (effects on the vocal source: -1 = all vocals)
     int fxSource = -1; double fxSendRevDb = -6;
     int freezeOn = 0, freezeGaps = 1; double freezeLevel = 0.7;
@@ -73,6 +76,7 @@ inline const std::vector<Param>& params() {
         AM_P("flamAmount", "Flam fix", "doubles", 0, 1, flamAmount),
         AM_P("agreement", "Differences", "doubles", 0, 2, agreement),
         AM_S("diffSideOnly", "Sides only", "doubles", diffSideOnly),
+        AM_S("doublesKeepPan", "Keep pan", "doubles", doublesKeepPan), AM_P("levelMode", "Level", "doubles", -1, 1, levelMode),
         AM_P("diffWidth", "Side width", "doubles", 0, 3, diffWidth),
         AM_S("throwsOn", "Delay throws", "throws", throwsOn),
         AM_C("throwDiv", "Throw time", "throws", throwDiv, "1/1", "1/2", "1/4", "1/8", "1/16"),
@@ -199,10 +203,10 @@ inline bool fromJson(const std::string& text, ProjectState& s) {
 struct Preset { std::string name, family, mode, info; std::vector<std::pair<std::string, double>> values; };
 inline const std::vector<Preset>& presets() {
     static const std::vector<Preset> P = {
-        { "Doubles: tight", "Aligned", "Mixing", "Flam fix + split, differences kept low: one solid voice, clean in mono.", { { "mode", 0 }, { "doublesOn", 1 }, { "flamAmount", 1 }, { "agreement", 0.5 }, { "diffSideOnly", 0 } } },
+        { "Doubles: tight", "Aligned", "Mixing", "Flam fix + split, differences kept low: one solid voice, clean in mono.", { { "mode", 0 }, { "doublesOn", 1 }, { "flamAmount", 1 }, { "agreement", 0.5 }, { "diffSideOnly", 0 }, { "doublesKeepPan", 0 } } },
         { "Doubles: wide and mono-safe", "Aligned", "Mixing", "Common voice in the centre, the takes' differences in the side only: big in stereo, one clean voice in mono.", { { "mode", 0 }, { "doublesOn", 1 }, { "flamAmount", 1 }, { "agreement", 1 }, { "diffSideOnly", 1 }, { "diffWidth", 1.6 } } },
         { "Doubles: human", "Aligned", "Mixing", "Half the flam fix and full differences: tighter, still loose.", { { "mode", 0 }, { "doublesOn", 1 }, { "flamAmount", 0.5 }, { "agreement", 1.3 }, { "diffSideOnly", 0 } } },
-        { "Vocal space", "Aligned", "Mixing", "Delay throws on phrase ends, reverb that blooms only in the gaps, and a phase pocket in the beat.", { { "mode", 0 }, { "throwsOn", 1 }, { "gapReverbOn", 1 }, { "pocketOn", 1 }, { "pocketAmount", 0.6 } } },
+        { "Vocal space", "Aligned", "Mixing", "Delay throws on phrase ends, reverb that blooms only in the gaps, and a phase pocket in the beat.", { { "mode", 0 }, { "throwsOn", 1 }, { "gapReverbOn", 1 }, { "pocketOn", 1 }, { "pocketAmount", 0.5 } } },
         { "Freeze tails", "Maligned", "Producer", "The voice's spectrum held through every gap, into the reverb.", { { "mode", 1 }, { "freezeOn", 1 }, { "freezeGaps", 1 }, { "fxSendRevDb", -6 } } },
         { "Inside-out shimmer", "Maligned", "Producer", "An octave up, darker formant, breathy, only in the stereo side.", { { "mode", 1 }, { "shimmerOn", 1 }, { "shimSemis", 12 }, { "shimFormant", -2 }, { "shimBreath", 0.3 }, { "shimInsideOut", 1 } } },
         { "Glitch entrances", "Maligned", "Producer", "Pre roll into each entrance: riser, filter opening, drive and swell.", { { "mode", 1 }, { "rollOn", 1 }, { "rollMode", 1 }, { "rollStartDiv", 3 }, { "rollEndDiv", 6 }, { "modPitch", 1 }, { "modPitchA", 0 }, { "modPitchB", 12 }, { "modFilter", 1 }, { "modDrive", 1 }, { "modDriveB", 0.4 }, { "modLevel", 1 }, { "modLevelA", -15 } } },

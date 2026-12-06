@@ -194,10 +194,12 @@ public:
                 for (size_t k = 0; k < n; ++k) {
                     const float c = sp.common[k], d = (float)(sp.difference[k] * s.agreement);
                     if (s.diffSideOnly) { y.L[k] = c * cg; y.R[k] = c * cg; side.L[k] += (pl >= pr ? 1.f : -1.f) * (float)s.diffWidth * d * cg; }
+                    else if (s.doublesKeepPan) { y.L[k] = (c + d) * pl; y.R[k] = (c + d) * pr; }
                     else { y.L[k] = c * cg + d * pl; y.R[k] = c * cg + d * pr; }
                 }
                 R.stems[i] = std::move(y);
             }
+        if (s.doublesOn && s.levelMode >= 0) levelStage(s, R, audible, gains);
         // sums
         Stereo vocals(n), beat(n), revIn(n), dlyIn(n);
         for (size_t i = 0; i < audio.size(); ++i) {
@@ -378,6 +380,61 @@ private:
         y.scale((float)dbToGain(s.ghostLevelDb)); AM_LOG(Debug) << "ghost notes: " << notes << " notes"; return y;
     }
     Reverb rev_; std::string revKey_, revOutKey_; Stereo revOut_;
+    std::string lvKey_; std::vector<std::vector<float>> lvB_; std::vector<double> lvMB_;   // level stage cache
+    // ---------------------------------------------------------------- level stage (after the doubles)
+    // Aligned voices reinforce each other, so the vocal group gets louder and the doubles more forward. levelMode 1 solves
+    // one gain per vocal-group source (lead, double, other, printed FX) so each one's share of the group sum (<x_i,S>/<S,S>,
+    // 100 Hz-8 kHz) and the sum's level return to the recording's; levelMode 0 matches each source to its own level.
+    static std::vector<float> bandMono(const Stereo& x, int sr) {
+        std::vector<float> y(x.size()); double hp = 0, lp = 0, px = 0; const double a = std::exp(-2 * M_PI * 100.0 / sr), b = std::exp(-2 * M_PI * 8000.0 / sr);
+        for (size_t k = 0; k < x.size(); ++k) { const double m = 0.5 * ((double)x.L[k] + x.R[k]); hp = a * (hp + m - px); px = m; lp = (1 - b) * hp + b * lp; y[k] = (float)lp; }
+        return y;
+    }
+public:
+    static std::vector<float> bandMonoPublic(const Stereo& x, int sr) { return bandMono(x, sr); }
+private:
+    template <class Aud, class Gains>
+    void levelStage(const ProjectState& s, RenderResult& R, Aud audible, Gains gains) {
+        const size_t n = length(); std::vector<size_t> G; bool processed = false;
+        for (size_t i = 0; i < audio.size(); ++i) { const int r = s.tracks[i].role;
+            if (audible(i) && (r == TrackState::Lead || r == TrackState::Double || r == TrackState::Other || r == TrackState::PrintedFx)) { G.push_back(i); processed |= r == TrackState::Double && R.stems[i].size(); } }
+        if (!processed || G.size() < 2) return;
+        auto stemOrDry = [&](size_t i) { if (R.stems[i].size()) return R.stems[i]; Stereo x = audio[i]; float gl, gr; gains(i, gl, gr); for (size_t k = 0; k < n; ++k) { x.L[k] *= gl; x.R[k] *= gr; } return x; };
+        const size_t m = G.size();
+        // the recording's side (band signals + their Gram matrix) only changes with the tracks or their gain/pan: cached
+        std::string key = std::to_string(n); for (size_t i : G) { float gl, gr; gains(i, gl, gr); key += "|" + std::to_string(i) + ":" + num(gl) + "," + num(gr); }
+        auto dot = [&](const std::vector<float>& x, const std::vector<float>& y) { double v = 0; for (size_t k = 0; k < n; ++k) v += (double)x[k] * y[k]; return v; };
+        if (key != lvKey_) {
+            lvB_.assign(m, {}); for (size_t j = 0; j < m; ++j) { Stereo d = audio[G[j]]; float gl, gr; gains(G[j], gl, gr); for (size_t k = 0; k < n; ++k) { d.L[k] *= gl; d.R[k] *= gr; } lvB_[j] = bandMono(d, sr); }
+            lvMB_.assign(m * m, 0); for (size_t a = 0; a < m; ++a) for (size_t b = a; b < m; ++b) lvMB_[a * m + b] = lvMB_[b * m + a] = dot(lvB_[a], lvB_[b]);
+            lvKey_ = key;
+        }
+        const auto& MB = lvMB_;
+        // the processed side: only the stems that changed need new band signals; pairs of unchanged ones reuse the Gram
+        std::vector<std::vector<float>> A(m); std::vector<bool> ch(m);
+        for (size_t j = 0; j < m; ++j) { ch[j] = R.stems[G[j]].size() > 0; if (ch[j]) A[j] = bandMono(R.stems[G[j]], sr); }
+        std::vector<double> MA(m * m);
+        for (size_t a = 0; a < m; ++a) for (size_t b = a; b < m; ++b)
+            MA[a * m + b] = MA[b * m + a] = (!ch[a] && !ch[b]) ? MB[a * m + b] : dot(ch[a] ? A[a] : lvB_[a], ch[b] ? A[b] : lvB_[b]);
+        std::vector<double> g(m, 1.0);
+        auto sharesOf = [&](const std::vector<double>& M, const std::vector<double>& w, std::vector<double>& sh) { double tot = 0; sh.assign(m, 0);
+            for (size_t a = 0; a < m; ++a) { double v = 0; for (size_t b = 0; b < m; ++b) v += M[a * m + b] * w[b]; sh[a] = w[a] * v; tot += sh[a]; }
+            for (auto& v : sh) v /= std::max(tot, 1e-30); return tot; };
+        if (s.levelMode == 1) {
+            std::vector<double> sb, sa; const double eb = sharesOf(MB, std::vector<double>(m, 1.0), sb);
+            for (int it = 0; it < 40; ++it) {
+                sharesOf(MA, g, sa); for (size_t j = 0; j < m; ++j) if (sb[j] > 0.005 && sa[j] > 0.005) g[j] *= std::sqrt(sb[j] / sa[j]);
+                const double ea = sharesOf(MA, g, sa); const double k = std::sqrt(eb / std::max(ea, 1e-30)); for (auto& v : g) v *= k;
+            }
+        } else for (size_t j = 0; j < m; ++j) g[j] = std::sqrt(MB[j * m + j] / std::max(MA[j * m + j], 1e-30));
+        std::ostringstream o; o << "level stage (" << (s.levelMode == 1 ? "balance as recorded" : "own level") << "):";
+        for (size_t j = 0; j < m; ++j) {
+            g[j] = std::clamp(g[j], 0.25, 4.0); o << " " << s.tracks[G[j]].name << " " << num(gainToDb(g[j])) << " dB;";
+            if (std::abs(gainToDb(g[j])) < 0.05) continue;
+            Stereo x = stemOrDry(G[j]); x.scale((float)g[j]); R.stems[G[j]] = std::move(x);
+        }
+        AM_LOG(Info) << o.str();
+    }
     static uint64_t audioHash(const Stereo& x) { uint64_t h = 1469598103934665603ull ^ x.size(); auto mix = [&](const std::vector<float>& v) { for (float f : v) { uint32_t b; std::memcpy(&b, &f, 4); h = (h ^ b) * 1099511628211ull; } }; mix(x.L); mix(x.R); return h; } Stereo vocAudio_; std::string deriveKey_;
     // the sensitivity and gap/phrase lengths only change what is derived from the learned frames: re-derive, no re-learn
     void rederiveIfNeeded(const ProjectState& st) {

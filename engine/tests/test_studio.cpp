@@ -177,7 +177,7 @@ int main() {
         std::vector<TrackState> ts(3); ts[0].name = "Lead"; ts[1].name = "Double"; ts[2].name = "Beat";
         Studio st; st.setSession({ hl, hd, hb }, ts, hsr); st.learnMissing();
         st.state.tracks[0].role = TrackState::Lead; st.state.tracks[0].ref = -1; st.state.tracks[1].role = TrackState::Double; st.state.tracks[1].ref = 0; st.state.tracks[2].role = TrackState::Beat;
-        st.relearnVocals(); st.state.pocketOn = 0; st.state.masterDb = 0; st.state.doublesOn = 1;
+        st.relearnVocals(); st.state.pocketOn = 0; st.state.masterDb = 0; st.state.doublesOn = 1; st.state.levelMode = -1;   // plumbing checks: no level stage
         auto maxDiff = [](const Stereo& a, const Stereo& b) { double d = 0; if (a.size() != b.size()) return 1e9; for (size_t i = 0; i < a.size(); ++i) d = std::max({ d, (double)std::abs(a.L[i] - b.L[i]), (double)std::abs(a.R[i] - b.R[i]) }); return d; };
         const auto D = st.render(st.state), H = st.render(st.state, RenderOptions{ true });
         check(H.stems.size() == 3 && H.stems[0].size() == 0 && H.stems[2].size() == 0 && H.stems[1].size() == hl.size(), "host render: Lead and Beat (pocket off) have no stem, the Double has one");
@@ -197,6 +197,21 @@ int main() {
         // pocket on: the beat becomes a processed track
         ProjectState pk = st.state; pk.pocketOn = 1; const auto HP = st.render(pk, RenderOptions{ true });
         check(HP.stems[2].size() == hl.size() && HP.stems[0].size() == 0, "host render: with the pocket on, the beat gets a stem");
+        {   // level stage
+            auto bandE = [&](const Stereo& x) { const auto b = Studio::bandMonoPublic(x, hsr); double e = 0; for (float v : b) e += (double)v * v; return e; };
+            auto groupE = [&](const RenderResult& R, bool dry) { Stereo sum(hl.size()); for (int i : { 0, 1 }) sum.add(dry || R.stems[i].size() == 0 ? st.audio[i] : R.stems[i]); return bandE(sum); };
+            ProjectState a1 = st.state; a1.levelMode = 1; const auto R1 = st.render(a1, RenderOptions{ true });
+            const double db1 = 10 * std::log10(groupE(R1, false) / groupE(R1, true));
+            ProjectState a0 = st.state; a0.levelMode = 0; const auto R0 = st.render(a0, RenderOptions{ true });
+            const double db0 = 10 * std::log10(bandE(R0.stems[1]) / bandE(st.audio[1]));
+            std::printf("    level stage: group sum %+.2f dB vs recorded (balance), double %+.2f dB vs its own (own level)\n", db1, db0);
+            check(std::abs(db1) < 0.3 && std::abs(db0) < 0.3, "level stage: balance restores the group sum level; own level keeps each source's level");
+        }
+        {   // flam fix v2: an already tight double is returned untouched (nothing inside the 5 ms fusion window moves)
+            std::vector<float> lm(hl.size()); for (size_t i = 0; i < hl.size(); ++i) lm[i] = hl.L[i] + hl.R[i]; TrackLearn tl = learnTrack(hl, hsr, {});
+            const auto same = flamFix(lm, lm, tl, tl, hsr, 1.0); double d = 0; for (size_t i = 0; i < lm.size(); ++i) d = std::max(d, (double)std::abs(same[i] - lm[i]));
+            check(d == 0.0, "flam fix: a double already in time is returned unchanged (no stretch, no cuts)");
+        }
         // tempo and key order: user > host > learned
         Studio o; o.learnedBpm = 100; o.learnedKey = { 9, true, 0 }; ProjectState ps;
         bool t1 = o.tempoFor(ps) == 100; o.hostBpm = 90; bool t2 = o.tempoFor(ps) == 90; ps.bpm = 140; bool t3 = o.tempoFor(ps) == 140;

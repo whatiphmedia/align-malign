@@ -1,4 +1,4 @@
-# Auto Malign ARA 0.1.6 (ARA phase 3: processing + playback)
+# Auto Malign ARA 0.1.7 (ARA phase 3: processing + playback)
 
 What it does now: learns every clip that uses it, as one session, and **plays the processed session**. Clips on Double tracks play flam-fixed and split. With Pocket on, Beat tracks play pocketed. Other clips play dry, resampled to the set's rate. The session effects (reverb, delay, throws, freeze...) play on the Main track device.
 
@@ -28,6 +28,12 @@ Nothing is detected or guessed. Add a tag to the **Live track name**:
 | `[return]` | return | a real return (send) track: left out |
 
 An untagged track has no role (other).
+
+## What 0.1.7 changes in the sound
+- **Flam fix v2:** each double is time-warped smoothly onto the lead's consonants (pitch kept, no cuts), so nothing repeats or drops out. Offsets under 5 ms are left alone.
+- **Doubles keep their pan.** The preset "Doubles: tight" still centres them.
+- **Level stage, "balance as recorded":** after alignment, each vocal-group track gets one gain, so its share of the group and the group's level match the recording.
+- **Pocket default: 50 %.**
 
 ## Controls in the debug window (until the phase-4 UI)
 - **Preset...**: applies a Studio preset.
