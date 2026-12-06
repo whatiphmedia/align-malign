@@ -13,7 +13,9 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include "am/ara/resample.h"
 #include "am/ara/session_map.h"
+#include <future>
 #include "am/studio/studio.h"
 #include <atomic>
 #include <map>
@@ -26,7 +28,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.1.1";
+static const char* kVersion = "0.1.2";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -82,8 +84,10 @@ struct SourceStore
 
 //==============================================================================
 // Reads one source on a worker, resamples it to the session rate and puts it in the store.
-static SourceStore::Ptr readAll (AudioFormatReader& r, int targetRate, String& why)
+// msRead/msResample: where the time went (the log shows both).
+static SourceStore::Ptr readAll (AudioFormatReader& r, int targetRate, String& why, double& msRead, double& msResample)
 {
+    const auto t0 = Time::getMillisecondCounterHiRes();
     const auto total = jmin ((int64) r.lengthInSamples, (int64) (r.sampleRate * 1800.0));
     const int ch = (int) jmax (1u, jmin (2u, (unsigned) r.numChannels));
     AudioBuffer<float> buf (ch, (int) total);
@@ -93,19 +97,21 @@ static SourceStore::Ptr readAll (AudioFormatReader& r, int targetRate, String& w
         const int n = (int) jmin ((int64) chunk, total - pos);
         if (! r.read (&buf, (int) pos, n, pos, true, ch > 1)) { why = "read failed at sample " + String (pos); return nullptr; }
     }
-    const double ratio = r.sampleRate / targetRate;
-    const bool same = std::abs (ratio - 1.0) < 1.0e-9;
-    const size_t outN = same ? (size_t) total : (size_t) std::floor ((double) total / ratio);
-    auto s = std::make_shared<st::Stereo> (outN);
-    for (int c = 0; c < 2; ++c)
+    const auto t1 = Time::getMillisecondCounterHiRes(); msRead = t1 - t0;
+    auto s = std::make_shared<st::Stereo>();
+    if (std::abs (r.sampleRate - targetRate) < 0.5)
     {
-        auto& dst = c == 0 ? s->L : s->R;
-        const float* src = buf.getReadPointer (jmin (c, ch - 1));
-        if (same) { std::copy (src, src + outN, dst.begin()); continue; }
-        std::vector<float> padded (src, src + total); padded.resize ((size_t) total + 256, 0.0f);   // the interpolator reads ahead
-        WindowedSincInterpolator interp;
-        interp.process (ratio, padded.data(), dst.data(), (int) outN);
+        s->L.assign (buf.getReadPointer (0), buf.getReadPointer (0) + total);
+        s->R.assign (buf.getReadPointer (ch - 1), buf.getReadPointer (ch - 1) + total);
     }
+    else
+    {
+        const sm::Resampler rs (r.sampleRate, targetRate);
+        auto right = std::async (std::launch::async, [&] { return rs.process (buf.getReadPointer (ch - 1), (size_t) total); });   // both channels at once
+        s->L = rs.process (buf.getReadPointer (0), (size_t) total);
+        s->R = right.get();
+    }
+    msResample = Time::getMillisecondCounterHiRes() - t1;
     return s;
 }
 
@@ -349,27 +355,29 @@ private:
             readPool.addJob ([this, reader, id, name, path, rate, gen, srcCount, srcRate, alive = std::weak_ptr<bool> (aliveFlag)]
             {
                 struct Done { std::weak_ptr<bool> a; std::atomic<int>& n; ~Done() { if (! a.expired()) --n; } } done { alive, readsPending };
-                const auto t0 = Time::getMillisecondCounterHiRes();
+                double msRead = 0, msRs = 0;
                 AudioFormatManager fm; fm.registerBasicFormats();
                 std::unique_ptr<AudioFormatReader> fr (File::isAbsolutePath (path) && File (path).existsAsFile() ? fm.createReaderFor (File (path)) : nullptr);
                 // The file is much faster than the host reader, but only exact: same length and rate as the ARA source
                 // (an MP3 decoder that keeps the encoder delay would shift the audio, and then the lengths differ).
                 const bool fileExact = fr != nullptr && fr->lengthInSamples == srcCount && std::abs (fr->sampleRate - srcRate) < 0.5;
                 String why, how = fileExact ? "file" : "ARA";
-                SourceStore::Ptr p = fileExact ? readAll (*fr, rate, why) : nullptr;
-                if (p == nullptr) { how = "ARA"; p = readAll (*reader, rate, why); }
+                SourceStore::Ptr p = fileExact ? readAll (*fr, rate, why, msRead, msRs) : nullptr;
+                if (p == nullptr) { how = "ARA"; p = readAll (*reader, rate, why, msRead, msRs); }
                 if (p == nullptr && fr != nullptr)
                 {
                     AM_LOG (Warn) << "ARA read failed for " << name << " (" << why << "), using the file (length " << (int64) fr->lengthInSamples << " vs " << srcCount << ")";
-                    how = "file (inexact)"; p = readAll (*fr, rate, why);
+                    how = "file (inexact)"; p = readAll (*fr, rate, why, msRead, msRs);
                 }
                 if (alive.expired()) return;
                 if (p == nullptr) { AM_LOG (Error) << "cannot read " << name << ": " << why; return; }
-                const double secs = (double) p->size() / rate, ms = Time::getMillisecondCounterHiRes() - t0;
+                const double secs = (double) p->size() / rate;
                 const bool kept = store.put (id, p, rate);
-                AM_LOG (Info) << "read " << name << " via " << how << ": " << secs << " s at " << rate << " Hz in " << (int) ms << " ms ("
-                              << (int) (secs / jmax (0.001, ms / 1000.0)) << "x realtime)" << (kept ? "" : ", dropped: the session rate changed meanwhile")
-                              << (how == "ARA" && fr != nullptr ? " (file length " + String ((int64) fr->lengthInSamples) + " vs " + String (srcCount) + ")" : String());
+                AM_LOG (Info) << "read " << name << " via " << how << ": " << secs << " s, " << srcRate << " Hz"
+                              << (std::abs (srcRate - rate) > 0.5 ? " -> " + String (rate) + " Hz" : String()) << " | read " << (int) msRead << " ms ("
+                              << (int) (secs / jmax (0.001, msRead / 1000.0)) << "x realtime), resample " << (int) msRs << " ms"
+                              << (kept ? "" : " | dropped: the session rate changed meanwhile")
+                              << (how == "ARA" && fr != nullptr ? " | file length " + String ((int64) fr->lengthInSamples) + " vs " + String (srcCount) : String());
                 if (kept) MessageManager::callAsync ([this, gen, id, alive] { if (! alive.expired() && readGen[id] == gen) kickDebounce(); });
             });
         });

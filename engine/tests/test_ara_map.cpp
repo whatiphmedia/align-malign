@@ -1,6 +1,8 @@
 // Auto Malign ARA phase 2: layout -> session mapping (no host needed): names/lanes, changed ranges, timeline assembly,
 // cache keys, the frames cache round trip, and the Studio entry points (setSession, learnMissing, relearnSection).
+#include "am/ara/resample.h"
 #include "am/ara/session_map.h"
+#include <chrono>
 #include "am/studio/studio.h"
 #include <cstdio>
 #include <filesystem>
@@ -90,6 +92,29 @@ int main() {
     studio::Studio S3; S3.setSession({ ara::assemble(moved, lookup, sr, L.length(sr)), audio[1] }, ts, sr); S3.learnMissing();
     check(S2.learned[0].phrases.size() == S3.learned[0].phrases.size() && S2.learned[0].phrases.size() >= 1
           && std::abs((double)S2.learned[0].phrases[0].a - S3.learned[0].phrases[0].a) < 0.02 * sr, "edit: a section re-learn matches learning the moved track from scratch");
+
+    // resampler: accuracy, anti-aliasing, speed
+    {
+        auto err = [](double in, double out, double f) {
+            const size_t n = (size_t)(2 * in); std::vector<float> x(n);
+            for (size_t i = 0; i < n; ++i) x[i] = (float)(0.5 * std::sin(2 * M_PI * f * i / in));
+            const auto y = ara::Resampler(in, out).process(x.data(), n);
+            double e = 0, r = 0;
+            for (size_t j = 200; j + 200 < y.size(); ++j) { const double ref = 0.5 * std::sin(2 * M_PI * f * j / out); e = std::max(e, std::abs(y[j] - ref)); r += y[j] * (double)y[j]; }
+            return std::make_pair(e, std::sqrt(r / (double)y.size()));
+        };
+        const auto a = err(48000, 44100, 1000), b = err(44100, 48000, 5000), c = err(48000, 44100, 15000), d = err(48000, 44143.7, 1000);
+        const auto alias = err(48000, 44100, 23500);
+        std::printf("    resample err: 48k->44.1k 1k %.1e, 44.1k->48k 5k %.1e, 15k %.1e, odd ratio %.1e; 23.5k alias rms %.1e\n", a.first, b.first, c.first, d.first, alias.second);
+        check(a.first < 1e-3 && b.first < 1e-3 && c.first < 1e-3 && d.first < 2e-3, "resample: a sine comes out as the same sine (error < -60 dB)");
+        check(alias.second < 3.5e-3, "resample: content above the new Nyquist is removed (< -46 dB)");
+        std::vector<float> x((size_t)(48000 * 120)); for (size_t i = 0; i < x.size(); ++i) x[i] = (float)std::sin(i * 0.01);
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto y = ara::Resampler(48000, 44100).process(x.data(), x.size());
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("    resample speed: 120 s mono 48k->44.1k in %.2f s (%.0fx realtime per channel)\n", s, 120 / s);
+        check(y.size() == (size_t)(44100 * 120) && 120 / s > 150, "resample: faster than 150x realtime per channel");
+    }
 
     std::printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails ? 1 : 0;
