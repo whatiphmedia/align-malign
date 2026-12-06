@@ -1,4 +1,4 @@
-# Auto Malign ARA 0.1.3 (ARA phase 3: processing + playback)
+# Auto Malign ARA 0.1.4 (ARA phase 3: processing + playback)
 
 What it does now: learns every clip that uses it, as one session, and **plays the processed session**. Clips on Double tracks play flam-fixed and split. With Pocket on, Beat tracks play pocketed. Other clips play dry, resampled to the set's rate. The session effects (reverb, delay, throws, freeze...) play on the Main track device.
 
@@ -18,7 +18,8 @@ Copy `Auto Malign ARA.vst3` to `C:\Program Files\Common Files\VST3\`, then resca
 
 ## Controls in the debug window (until the phase-4 UI)
 - **Preset...**: applies a Studio preset.
-- **Bypass (A/B)**: every clip plays dry, with no effects.
+- **Bypass (A/B)**: every clip plays dry, with no effects. Instant.
+- **Listen: changes only**: clips play only what Auto Malign changes (processed minus dry). Silence means nothing is processed there.
 - **Doubles** and **Pocket** toggles.
 - The settings are saved in the Live set.
 - The second status line shows what is processed, where the effects play, the tempo source (Live or detected) and the render time.
@@ -28,7 +29,7 @@ Use a lead vocal plus at least one double (same words and notes) on separate tra
 1. **Action:** add Auto Malign ARA to every clip of those tracks (**clip instances**).
 2. **Action:** open any clip instance and check:
    - The Double track's role is `double of <lead>`, and the second status line shows `1 processed track(s)` (or more).
-   - Play: the doubles are tighter. Toggle **Bypass (A/B)** while playing. Each toggle switches without a click.
+   - Play with **Listen: changes only** on. You should hear the Double's changes; silence means nothing is processed. Then turn it off and toggle **Bypass (A/B)** while playing. Each toggle should switch at once, without a click.
    - `tempo ... (Live)` matches the set's tempo. The log has a `Live tempo:` line; send it even when it says `none`.
 3. **Action:** drag a Double clip along the timeline while playing. Until `render v…` appears in the log, that clip plays **dry**, never stale audio. Then it plays processed again.
 4. **Action:** put a plain Auto Malign ARA device on the **Main** track (**Main instance**). Open it and check that **Play session FX here** is ticked (tick it if not). Choose the preset **Vocal space** and play: delay throws should appear on phrase ends.

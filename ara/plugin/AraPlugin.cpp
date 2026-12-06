@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <deque>
 
 namespace amara
 {
@@ -32,7 +33,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.1.3";
+static const char* kVersion = "0.1.4";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -149,7 +150,8 @@ static RenderSlot& fxSlot() { static RenderSlot s; return s; }   // the session 
 
 // Work queued or running in any document controller. An offline render (export) waits for it, bounded.
 static std::atomic<int> gBusy { 0 };
-static std::atomic<int> gFxPlayers { 0 };   // plain instances set to play the session FX (should be exactly one)
+static std::atomic<int> gFxPlayers { 0 };
+static std::atomic<bool> gBypass { false }, gDelta { false };   // instant A/B and "changes only", read by every renderer   // plain instances set to play the session FX (should be exactly one)
 static void waitForSessionOffline()
 {
     if (gBusy.load() == 0) return;
@@ -188,7 +190,7 @@ public:
         tempBuffer = std::make_unique<AudioBuffer<float>> (numChannels, maxBlock);
         offline = anr == AlwaysNonRealtime::yes;
         readers.clear(); data.clear(); seenVersion = -1; set.reset(); seenSet = -1;
-        weights.clear(); weights.reserve (512); fadeStep = (float) (1.0 / (0.010 * sr));
+        weights.clear(); weights.reserve (512); plan.clear(); plan.reserve (512); fadeStep = (float) (1.0 / (0.010 * sr));
         for (auto* r : getPlaybackRegions())
         {
             auto* src = r->getAudioModification()->getAudioSource();
@@ -207,65 +209,57 @@ public:
     {
         buffer.clear();
         if (realtime == AudioProcessor::Realtime::no) waitForSessionOffline();
-        const ScopedTryReadLock lk (lockRef);
-        if (! lk.isLocked()) return true;
-        refresh(); refreshSet();
+        {
+            // The ARA model may only be read outside Live's edits. While it edits (dragging a clip), keep playing the last
+            // plan instead of going silent: it holds no ARA objects, only our own buffers (still referenced by data/set).
+            const ScopedTryReadLock lk (lockRef);
+            modelReadable = lk.isLocked();
+            if (modelReadable) { refresh(); refreshSet(); buildPlan(); }
+        }
         if (! pos.getIsPlaying()) return true;
-        const bool useSet = set != nullptr && ! set->bypass && std::abs (set->rate - sampleRate) < 0.5;
-
         const int n = buffer.getNumSamples();
         const int64 t0 = pos.getTimeInSamples().orFallback (0);
+        const bool delta = gDelta.load(), bypass = gBypass.load();
         bool ok = true;
-        for (auto* r : getPlaybackRegions())
+        for (auto& s : plan)
         {
-            const double p0 = r->getStartInPlaybackTime() * sampleRate, p1 = p0 + r->getDurationInPlaybackTime() * sampleRate;
-            const int a = (int) jlimit<int64> (0, n, (int64) std::ceil (p0) - t0), b = (int) jlimit<int64> (0, n, (int64) std::ceil (p1) - t0);
+            const int a = (int) jlimit<int64> (0, n, (int64) std::ceil (s.p0) - t0), b = (int) jlimit<int64> (0, n, (int64) std::ceil (s.p1) - t0);
             if (b <= a) continue;
-            auto* src = r->getAudioModification()->getAudioSource();
-            const double s0 = r->getStartInAudioModificationTime() * sampleRate;
-            const double ratio = r->getDurationInPlaybackTime() > 0 ? r->getDurationInAudioModificationTime() / r->getDurationInPlaybackTime() : 1.0;
-
-            // the processed stem, if this region is where the render put it
-            const st::Stereo* proc = nullptr;
-            if (useSet)
-                if (auto t = set->tracks.find ((const void*) r->getRegionSequence<ARARegionSequence>()); t != set->tracks.end() && t->second.stem != nullptr
-                    && sm::renderedHere (t->second.regions, src->getPersistentID(), r->getStartInAudioModificationTime(), r->getDurationInAudioModificationTime(),
-                                         r->getStartInPlaybackTime(), r->getDurationInPlaybackTime()))
-                    proc = t->second.stem.get();
+            const st::Stereo* proc = bypass ? nullptr : s.proc;
             const float target = proc != nullptr ? 1.f : 0.f;
-            float& w = weightFor (r, target);
-
-            auto it = data.find (src);
-            const st::Stereo* dry = it != data.end() ? it->second.get() : nullptr;
-            if (dry != nullptr || proc != nullptr || w != target)
+            float& w = *s.w;
+            if (s.dry == nullptr && proc == nullptr && w == target)
             {
-                for (int i = a; i < b; ++i)
-                {
-                    float l = 0, rr = 0;
-                    if (w < 1.f && dry != nullptr)
-                    {
-                        const auto& x = *dry;
-                        const double sp = s0 + ((double) (t0 + i) - p0) * ratio;
-                        if (sp >= 0 && sp < (double) x.size() - 1)
-                        {
-                            const size_t k = (size_t) sp; const float f = (float) (sp - (double) k);
-                            l = (1.f - w) * (x.L[k] + f * (x.L[k + 1] - x.L[k])); rr = (1.f - w) * (x.R[k] + f * (x.R[k + 1] - x.R[k]));
-                        }
-                    }
-                    if (w > 0.f && proc != nullptr && (size_t) (t0 + i) < proc->size()) { l += w * proc->L[(size_t) (t0 + i)]; rr += w * proc->R[(size_t) (t0 + i)]; }
-                    if (w != target) w = target > w ? jmin (target, w + fadeStep) : jmax (target, w - fadeStep);
-                    if (numChannels == 1) buffer.addSample (0, i, 0.5f * (l + rr));
-                    else { buffer.addSample (0, i, l); buffer.addSample (1, i, rr); }
-                }
+                if (delta) continue;
+                // fallback: the host reader (same rate, no stretch); only with the model readable
+                if (! modelReadable || s.reader == nullptr || std::abs (s.ratio - 1.0) > 1.0e-4) { ok = false; continue; }
+                if (auto* bf = dynamic_cast<BufferingAudioReader*> (s.reader)) bf->setReadTimeout (realtime == AudioProcessor::Realtime::no ? 100 : 0);
+                const int64 from = (int64) std::llround (s.s0 + ((double) (t0 + a) - s.p0));
+                if (from < 0 || ! s.reader->read (tempBuffer.get(), 0, b - a, from, true, true)) { ok = false; continue; }
+                for (int c = 0; c < numChannels; ++c) buffer.addFrom (c, a, *tempBuffer, c, 0, b - a);
                 continue;
             }
-            // fallback: the host reader (same rate, no stretch)
-            auto rd = readers.find (src);
-            if (rd == readers.end() || src->getChannelCount() != numChannels || std::abs (ratio - 1.0) > 1.0e-4) { ok = false; continue; }
-            if (auto* bf = dynamic_cast<BufferingAudioReader*> (rd->second.get())) bf->setReadTimeout (realtime == AudioProcessor::Realtime::no ? 100 : 0);
-            const int64 from = (int64) std::llround (s0 + ((double) (t0 + a) - p0));
-            if (from < 0 || ! rd->second->read (tempBuffer.get(), 0, b - a, from, true, true)) { ok = false; continue; }
-            for (int c = 0; c < numChannels; ++c) buffer.addFrom (c, a, *tempBuffer, c, 0, b - a);
+            for (int i = a; i < b; ++i)
+            {
+                float dl = 0, dr = 0, l = 0, rr = 0;
+                if ((w < 1.f || delta) && s.dry != nullptr)
+                {
+                    const auto& x = *s.dry;
+                    const double sp = s.s0 + ((double) (t0 + i) - s.p0) * s.ratio;
+                    if (sp >= 0 && sp < (double) x.size() - 1)
+                    { const size_t k = (size_t) sp; const float f = (float) (sp - (double) k); dl = x.L[k] + f * (x.L[k + 1] - x.L[k]); dr = x.R[k] + f * (x.R[k + 1] - x.R[k]); }
+                }
+                if (delta)   // "changes only": processed minus dry, silent where nothing is processed
+                { if (proc != nullptr && (size_t) (t0 + i) < proc->size()) { l = proc->L[(size_t) (t0 + i)] - dl; rr = proc->R[(size_t) (t0 + i)] - dr; } }
+                else
+                {
+                    l = (1.f - w) * dl; rr = (1.f - w) * dr;
+                    if (w > 0.f && proc != nullptr && (size_t) (t0 + i) < proc->size()) { l += w * proc->L[(size_t) (t0 + i)]; rr += w * proc->R[(size_t) (t0 + i)]; }
+                    if (w != target) w = target > w ? jmin (target, w + fadeStep) : jmax (target, w - fadeStep);
+                }
+                if (numChannels == 1) buffer.addSample (0, i, 0.5f * (l + rr));
+                else { buffer.addSample (0, i, l); buffer.addSample (1, i, rr); }
+            }
         }
         return ok;
     }
@@ -297,12 +291,38 @@ private:
         RenderPtr p; if (! slot.tryGet (p)) return;
         set.swap (p); seenSet = v;   // p (the old set) is normally still held by the slot as `prev`
     }
+    // What each region plays, rebuilt from the model whenever it can be read (see processBlock).
+    struct Seg { double p0 = 0, p1 = 0, s0 = 0, ratio = 1; const st::Stereo* dry = nullptr; const st::Stereo* proc = nullptr; float* w = nullptr; AudioFormatReader* reader = nullptr; };
+    void buildPlan()
+    {
+        plan.clear();
+        const bool useSet = set != nullptr && std::abs (set->rate - sampleRate) < 0.5;
+        for (auto* r : getPlaybackRegions())
+        {
+            if (plan.size() == plan.capacity()) break;
+            auto* src = r->getAudioModification()->getAudioSource();
+            Seg s;
+            s.p0 = r->getStartInPlaybackTime() * sampleRate; s.p1 = s.p0 + r->getDurationInPlaybackTime() * sampleRate;
+            s.s0 = r->getStartInAudioModificationTime() * sampleRate;
+            s.ratio = r->getDurationInPlaybackTime() > 0 ? r->getDurationInAudioModificationTime() / r->getDurationInPlaybackTime() : 1.0;
+            if (useSet)
+                if (auto t = set->tracks.find ((const void*) r->getRegionSequence<ARARegionSequence>()); t != set->tracks.end() && t->second.stem != nullptr
+                    && sm::renderedHere (t->second.regions, src->getPersistentID(), r->getStartInAudioModificationTime(), r->getDurationInAudioModificationTime(),
+                                         r->getStartInPlaybackTime(), r->getDurationInPlaybackTime()))
+                    s.proc = t->second.stem.get();
+            if (auto it = data.find (src); it != data.end()) s.dry = it->second.get();
+            if (auto rd = readers.find (src); rd != readers.end() && src->getChannelCount() == numChannels) s.reader = rd->second.get();
+            s.w = &weightFor (r, s.proc != nullptr ? 1.f : 0.f);
+            plan.push_back (s);
+        }
+    }
+
     // Each region's dry<->processed mix. New regions start at their target (no fade on the first block).
     float& weightFor (ARAPlaybackRegion* r, float target)
     {
         for (auto& e : weights) if (e.first == r) return e.second;
         if (weights.size() < weights.capacity()) { weights.emplace_back (r, target); return weights.back().second; }
-        spare = target; return spare;
+        spares.push_back (target); return spares.back();
     }
 
     struct ReadAhead final : public TimeSliceThread { ReadAhead() : TimeSliceThread ("AM ARA read-ahead") { startThread (Thread::Priority::high); } };
@@ -312,7 +332,10 @@ private:
     RenderPtr set;
     int seenSet = -1;
     std::vector<std::pair<ARAPlaybackRegion*, float>> weights;
-    float fadeStep = 0.002f, spare = 0;
+    std::vector<Seg> plan;
+    bool modelReadable = false;
+    float fadeStep = 0.002f;
+    std::deque<float> spares;   // only past 512 regions (allocates; never in practice)
     SharedResourcePointer<ReadAhead> readAhead;
     std::map<ARAAudioSource*, std::unique_ptr<AudioFormatReader>> readers;
     std::map<ARAAudioSource*, SourceStore::Ptr> data;
@@ -353,7 +376,12 @@ public:
     // Settings from the debug view (phase 4 replaces it with the Studio UI). Applied on the learner thread, then re-rendered.
     st::ProjectState stateCopy() { std::lock_guard<std::mutex> g (statusLock); return mirror; }
     void applyPreset (const std::string& name) { queueEdit ([this, name] { studio.applyPresetNamed (name); }); }
-    void setParam (const std::string& id, double v) { queueEdit ([this, id, v] { studio.set (id, v); }); }
+    void setParam (const std::string& id, double v)
+    {
+        if (id == "delta") { gDelta = v > 0.5; AM_LOG (Info) << "listen: " << (gDelta ? "changes only" : "full"); return; }
+        if (id == "bypass") { gBypass = v > 0.5; AM_LOG (Info) << "bypass " << (gBypass ? "on" : "off"); queueEdit ([this, v] { studio.set ("bypass", v); }, false); return; }
+        queueEdit ([this, id, v] { studio.set (id, v); });
+    }
 
 protected:
     // ------------------------------------------------------------ model edits: snapshot the layout, debounce, sync
@@ -563,14 +591,14 @@ private:
         });
     }
     // A settings edit (or nothing: just re-render), then one render for all edits queued meanwhile.
-    void queueEdit (std::function<void()> edit)
+    void queueEdit (std::function<void()> edit, bool render = true)
     {
         ++gBusy;
-        worker.addJob ([this, edit]
+        worker.addJob ([this, edit, render]
         {
             if (edit) edit();
             mirrorState();
-            if (! renderQueued.exchange (true)) worker.addJob ([this] { renderQueued = false; renderAndPublish(); --gBusy; });   // carries this job's count
+            if (render && ! renderQueued.exchange (true)) worker.addJob ([this] { renderQueued = false; renderAndPublish(); --gBusy; });   // carries this job's count
             else --gBusy;
         });
     }
@@ -583,13 +611,15 @@ private:
         studio.hostBpm = hostBpm.load(); studio.hostKeyTonic = hostTonic.load(); studio.hostKeyMinor = hostMinor.load();
         mirrorState();
         auto set = std::make_shared<RenderSet>();
-        set->rate = cur.rate; set->version = ++renderVersion; set->bypass = studio.state.bypass != 0;
+        set->rate = cur.rate; set->version = ++renderVersion;
+        gBypass = studio.state.bypass != 0;   // bypass is instant (renderers read gBypass); the set is always the processed one
         String info;
         if (cur.keys.empty() || studio.length() == 0) info = "processing: nothing to render yet";
         else
         {
             const auto t0 = Time::getMillisecondCounterHiRes();
-            auto R = studio.render (studio.state, st::RenderOptions { true });
+            auto snap = studio.state; snap.bypass = 0;
+            auto R = studio.render (snap, st::RenderOptions { true });
             int processed = 0;
             for (size_t i = 0; i < cur.keys.size() && i < R.stems.size(); ++i)
             {
@@ -600,11 +630,11 @@ private:
             const bool fx = R.extras.size() > 0 && R.extras.peak() > 1.0e-6f;
             if (fx) set->extras = std::make_shared<const st::Stereo> (std::move (R.extras));
             const int ms = (int) (Time::getMillisecondCounterHiRes() - t0);
-            info << "processing: " << (set->bypass ? String ("BYPASS (all dry)") : String (processed) + " processed track(s), the rest dry") << "  |  session FX "
+            info << "processing: " << String (processed) + " processed track(s), the rest dry" << "  |  session FX "
                  << (fx ? (gFxPlayers.load() == 1 ? "on the Main track device" : gFxPlayers.load() == 0 ? "NOT PLAYING: enable 'Play session FX' on the Main track device"
                                                                                                        : "playing on " + String (gFxPlayers.load()) + " devices: enable only one")
                         : String ("none")) << "  |  tempo " << String (studio.bpm(), 1) << " BPM" << (studio.hostBpm > 0 ? " (Live)" : " (detected)") << "  |  render " << ms << " ms";
-            AM_LOG (Info) << "render v" << set->version << ": " << processed << " processed tracks, FX " << (fx ? "yes" : "no") << ", " << ms << " ms" << (set->bypass ? ", bypass" : "");
+            AM_LOG (Info) << "render v" << set->version << ": " << processed << " processed tracks, FX " << (fx ? "yes" : "no") << ", " << ms << " ms";
         }
         { std::lock_guard<std::mutex> g (statusLock); renderInfo = info; status = header() + "  |  " + progress + "\n" + renderInfo + "\n" + table; }
         RenderPtr p = set;
@@ -618,6 +648,7 @@ private:
     {
         const int rate = store.getRate();
         const auto tracks = L.sessionTracks();
+        if (tracks.empty()) cur = Cur {};   // nothing left (also on close): no render
         if (rate <= 0 || tracks.empty()) { publish (L, rate <= 0 ? "waiting for audio" : "no clips with Auto Malign"); return; }
         const size_t len = L.length (rate);
         const auto t0 = Time::getMillisecondCounterHiRes();
@@ -651,7 +682,9 @@ private:
                 const auto old = std::find (cur.keys.begin(), cur.keys.end(), tracks[i]->key);
                 if (old != cur.keys.end() && (size_t) (old - cur.keys.begin()) < studio.state.tracks.size()) ts = studio.state.tracks[(size_t) (old - cur.keys.begin())];
                 else ts.role = st::Studio::roleFromName (tracks[i]->name);
-                if (ts.ref >= 0) ts.ref = -1;   // indices changed; doubles detection sets it again
+                // indices changed: lead/double come from doubles detection, so let it run again (it only looks at "other" tracks)
+                if (ts.role == st::TrackState::Lead || ts.role == st::TrackState::Double) ts.role = st::TrackState::Other;
+                ts.ref = -1;
                 ts.name = tracks[i]->name; ts.path = tracks[i]->regions.front().sourceId;
                 states.push_back (ts);
             }
@@ -813,7 +846,7 @@ private:
     {
         if (isNonRealtime()) waitForSessionOffline();
         if (const int v = fxSlot().version.load(); v != fxSeen) { RenderPtr p; if (fxSlot().tryGet (p)) { fxSet.swap (p); fxSeen = v; } }
-        if (fxSet == nullptr || fxSet->bypass || fxSet->extras == nullptr || std::abs (fxSet->rate - getSampleRate()) > 0.5) return;
+        if (fxSet == nullptr || gBypass.load() || fxSet->extras == nullptr || std::abs (fxSet->rate - getSampleRate()) > 0.5) return;
         auto* ph = getPlayHead(); if (ph == nullptr) return;
         const auto pos = ph->getPosition(); if (! pos || ! pos->getIsPlaying()) return;
         const int64 t0 = pos->getTimeInSamples().orFallback (-1); if (t0 < 0) return;
@@ -852,7 +885,7 @@ public:
         presetBox.onChange = [this] { const int i = presetBox.getSelectedItemIndex(); if (i < 0) return; if (auto* d = registry().first()) d->applyPreset (st::presets()[(size_t) i].name); presetBox.setSelectedId (0, dontSendNotification); };
         addAndMakeVisible (presetBox);
         auto bindToggle = [this] (ToggleButton& b, const char* id) { b.onClick = [&b, id] { if (auto* d = registry().first()) d->setParam (id, b.getToggleState() ? 1.0 : 0.0); }; addAndMakeVisible (b); };
-        bindToggle (bypass, "bypass"); bindToggle (doubles, "doublesOn"); bindToggle (pocket, "pocketOn");
+        bindToggle (bypass, "bypass"); bindToggle (doubles, "doublesOn"); bindToggle (pocket, "pocketOn"); bindToggle (delta, "delta");
         fxHere.onClick = [this] { proc.setSessionFx (fxHere.getToggleState()); };
         if (! proc.isAra()) addAndMakeVisible (fxHere);
         relearn.onClick   = [] { if (auto* d = registry().first()) d->relearnAll(); };
@@ -874,7 +907,7 @@ public:
         r.removeFromTop (6);
         auto row = r.removeFromTop (28);
         presetBox.setBounds (row.removeFromLeft (260)); row.removeFromLeft (10);
-        for (auto* b : { &bypass, &doubles, &pocket }) { b->setBounds (row.removeFromLeft (120)); row.removeFromLeft (4); }
+        for (auto* b : { &bypass, &doubles, &pocket, &delta }) { b->setBounds (row.removeFromLeft (b == &delta ? 170 : 110)); row.removeFromLeft (4); }
         fxHere.setBounds (row.removeFromLeft (300));
         r.removeFromTop (6);
         table.setBounds (r.removeFromTop (r.getHeight() * 2 / 5));
@@ -897,6 +930,7 @@ private:
             bypass.setToggleState (ps.bypass != 0, dontSendNotification);
             doubles.setToggleState (ps.doublesOn != 0, dontSendNotification);
             pocket.setToggleState (ps.pocketOn != 0, dontSendNotification);
+            delta.setToggleState (gDelta.load(), dontSendNotification);
         }
         fxHere.setToggleState (proc.sessionFx(), dontSendNotification);
         fxHere.setButtonText ("Play session FX here (Main track)" + String (gFxPlayers.load() > 1 ? "  [" + String (gFxPlayers.load()) + " devices on!]" : String()));
@@ -915,7 +949,7 @@ private:
     TextEditor table, logView;
     TextButton relearn { "Re-learn all" }, openCache { "Open cache folder" }, openLog { "Open log file" }, copyLog { "Copy log" };
     ComboBox presetBox;
-    ToggleButton bypass { "Bypass (A/B)" }, doubles { "Doubles" }, pocket { "Pocket" }, fxHere { "Play session FX here (Main track)" };
+    ToggleButton bypass { "Bypass (A/B)" }, doubles { "Doubles" }, pocket { "Pocket" }, delta { "Listen: changes only" }, fxHere { "Play session FX here (Main track)" };
     String shownStatus;
     long serial = 0;
 };

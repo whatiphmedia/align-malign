@@ -5,6 +5,7 @@
 #include "doubles.h"
 #include "project.h"
 #include "undo.h"
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -232,7 +233,10 @@ public:
         if (s.ghostOn) addLayer("Ghost notes", ghostNotes(src, SL, s));
         revIn.add(fxSum, (float)dbToGain(s.fxSendRevDb));
         // native returns
-        Stereo rev = reverb(s).process(revIn); rev.scale((float)dbToGain(s.revLevelDb));
+        // the reverb is the slowest part: reuse it while its input and settings are unchanged
+        const Reverb& rvb = reverb(s); const std::string rk = revKey_ + "|" + std::to_string(audioHash(revIn));
+        if (rk != revOutKey_) { revOut_ = rvb.process(revIn); revOutKey_ = rk; }
+        Stereo rev = revOut_; rev.scale((float)dbToGain(s.revLevelDb));
         if (s.gapReverbOn) for (size_t k = 0; k < n; ++k) { const float d = (float)(1 - s.gapDuck * singing[k]); rev.L[k] *= d; rev.R[k] *= d; }
         DelaySettings ds; ds.time = { true, divFromIndex(s.dlyDiv), false, s.dlyDotted > 0.5 }; ds.feedback = s.dlyFeedback;
         const double tempo = tempoFor(s);
@@ -372,7 +376,8 @@ private:
         for (size_t i = 0; i < y.size(); ++i) { y.L[i] -= src.L[i]; y.R[i] -= src.R[i]; }
         y.scale((float)dbToGain(s.ghostLevelDb)); AM_LOG(Debug) << "ghost notes: " << notes << " notes"; return y;
     }
-    Reverb rev_; std::string revKey_; Stereo vocAudio_; std::string deriveKey_;
+    Reverb rev_; std::string revKey_, revOutKey_; Stereo revOut_;
+    static uint64_t audioHash(const Stereo& x) { uint64_t h = 1469598103934665603ull ^ x.size(); auto mix = [&](const std::vector<float>& v) { for (float f : v) { uint32_t b; std::memcpy(&b, &f, 4); h = (h ^ b) * 1099511628211ull; } }; mix(x.L); mix(x.R); return h; } Stereo vocAudio_; std::string deriveKey_;
     // the sensitivity and gap/phrase lengths only change what is derived from the learned frames: re-derive, no re-learn
     void rederiveIfNeeded(const ProjectState& st) {
         const std::string k = num(st.trigSensitivity) + "|" + num(st.trigMinGapS);
