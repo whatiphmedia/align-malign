@@ -1,0 +1,659 @@
+// Auto Malign ARA, phase 2: the ARA shell + learning (see claude/plan-ara-live13.md, claude/ara-phase1-probe.md).
+//
+//   ARA document controller  ->  one am::studio::Studio session
+//     region sequences (Live tracks; take lanes are kept out)  ->  Studio tracks
+//     playback regions                                         ->  where each source sits on the track's timeline
+//   Sources are read with a host reader made on the MESSAGE THREAD after samples access is on (probe finding), on a
+//   worker, with the clip file (persistent ID = base64 path) as the fallback, and resampled to the host rate.
+//   Edits are debounced (300 ms after the last one), then only the changed section of the changed tracks is re-learned.
+//   Learned frames are cached on disk by a hash of the track's region layout (sources' persistent IDs, rates, lengths),
+//   so reopening a set does not re-learn.
+//   The playback renderer plays the dry, resampled timeline (processing arrives in phase 3).
+//   The editor is a debug view: session, tracks, and the live log (also in Documents/Auto Malign/ARA/ara-log.txt).
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <juce_gui_basics/juce_gui_basics.h>
+#include "am/ara/resample.h"
+#include "am/ara/session_map.h"
+#include <future>
+#include "am/studio/studio.h"
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <set>
+
+namespace amara
+{
+using namespace juce;
+namespace st = am::studio;
+namespace sm = am::ara;
+
+static const char* kVersion = "0.1.2";
+static constexpr int kDebounceMs = 300;
+
+static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
+static File logDir()   { auto d = baseDir().getChildFile ("ARA"); d.createDirectory(); return d; }
+static File cacheDir() { auto d = baseDir().getChildFile ("ARA cache"); d.createDirectory(); return d; }
+static std::string cacheFile (const std::string& key) { return cacheDir().getChildFile (String (key) + ".amlf").getFullPathName().toStdString(); }
+
+static void initLog()
+{
+    static std::once_flag once;
+    std::call_once (once, []
+    {
+        st::Log::get().setLevel (st::Log::Debug);
+        st::Log::get().setFile (logDir().getChildFile ("ara-log.txt").getFullPathName().toStdString());
+        AM_LOG (Info) << "---------------- Auto Malign ARA " << kVersion << " loaded, host: " << PluginHostType().getHostDescription();
+    });
+}
+
+// The host's playback rate, from whichever instance (plain or ARA) was prepared last. 0 = not known yet.
+static std::atomic<int> gHostRate { 0 };
+
+// Live 13's persistent ID is base64 of the file path (+ NUL).
+static String pathFromPersistentId (const std::string& id)
+{
+    if (id.empty()) return {};
+    MemoryOutputStream out;
+    if (! Base64::convertFromBase64 (out, id.c_str())) return {};
+    return String::fromUTF8 ((const char*) out.getData(), (int) strnlen ((const char*) out.getData(), out.getDataSize()));
+}
+
+//==============================================================================
+// The sources' audio at the session rate, shared by the learner and the playback renderers.
+struct SourceStore
+{
+    using Ptr = std::shared_ptr<const st::Stereo>;
+    std::mutex m;
+    std::map<std::string, Ptr> byId;
+    int rate = 0;
+    std::atomic<int> version { 0 };
+
+    int getRate() { std::lock_guard<std::mutex> g (m); return rate; }
+    void reset (int newRate) { std::lock_guard<std::mutex> g (m); byId.clear(); rate = newRate; ++version; }
+    bool put (const std::string& id, Ptr p, int atRate)
+    {
+        std::lock_guard<std::mutex> g (m);
+        if (atRate != rate) return false;      // read for a rate that is no longer the session's
+        byId[id] = std::move (p); ++version; return true;
+    }
+    void erase (const std::string& id) { std::lock_guard<std::mutex> g (m); byId.erase (id); ++version; }
+    Ptr get (const std::string& id) { std::lock_guard<std::mutex> g (m); auto it = byId.find (id); return it == byId.end() ? nullptr : it->second; }
+    bool has (const std::string& id) { return get (id) != nullptr; }
+};
+
+//==============================================================================
+// Reads one source on a worker, resamples it to the session rate and puts it in the store.
+// msRead/msResample: where the time went (the log shows both).
+static SourceStore::Ptr readAll (AudioFormatReader& r, int targetRate, String& why, double& msRead, double& msResample)
+{
+    const auto t0 = Time::getMillisecondCounterHiRes();
+    const auto total = jmin ((int64) r.lengthInSamples, (int64) (r.sampleRate * 1800.0));
+    const int ch = (int) jmax (1u, jmin (2u, (unsigned) r.numChannels));
+    AudioBuffer<float> buf (ch, (int) total);
+    const int chunk = 1 << 16;
+    for (int64 pos = 0; pos < total; pos += chunk)
+    {
+        const int n = (int) jmin ((int64) chunk, total - pos);
+        if (! r.read (&buf, (int) pos, n, pos, true, ch > 1)) { why = "read failed at sample " + String (pos); return nullptr; }
+    }
+    const auto t1 = Time::getMillisecondCounterHiRes(); msRead = t1 - t0;
+    auto s = std::make_shared<st::Stereo>();
+    if (std::abs (r.sampleRate - targetRate) < 0.5)
+    {
+        s->L.assign (buf.getReadPointer (0), buf.getReadPointer (0) + total);
+        s->R.assign (buf.getReadPointer (ch - 1), buf.getReadPointer (ch - 1) + total);
+    }
+    else
+    {
+        const sm::Resampler rs (r.sampleRate, targetRate);
+        auto right = std::async (std::launch::async, [&] { return rs.process (buf.getReadPointer (ch - 1), (size_t) total); });   // both channels at once
+        s->L = rs.process (buf.getReadPointer (0), (size_t) total);
+        s->R = right.get();
+    }
+    msResample = Time::getMillisecondCounterHiRes() - t1;
+    return s;
+}
+
+//==============================================================================
+class AmDocumentController;
+
+struct Registry   // every document controller in this process, so a plain (track/master) instance can show the session
+{
+    std::mutex m;
+    std::vector<AmDocumentController*> all;
+    void add (AmDocumentController* d)    { std::lock_guard<std::mutex> g (m); all.push_back (d); }
+    void remove (AmDocumentController* d) { std::lock_guard<std::mutex> g (m); all.erase (std::remove (all.begin(), all.end(), d), all.end()); }
+    AmDocumentController* first()         { std::lock_guard<std::mutex> g (m); return all.empty() ? nullptr : all.front(); }
+};
+static Registry& registry() { static Registry r; return r; }
+
+//==============================================================================
+// Plays the dry timeline from the store (resampled), or the host reader while the store has nothing yet.
+class AmRenderer final : public ARAPlaybackRenderer
+{
+public:
+    AmRenderer (ARA::PlugIn::DocumentController* dc, SourceStore& s, ReadWriteLock& l) : ARAPlaybackRenderer (dc), store (s), lockRef (l) {}
+
+    void prepareToPlay (double sr, int maxBlock, int numCh, AudioProcessor::ProcessingPrecision, AlwaysNonRealtime anr) override
+    {
+        sampleRate = sr; numChannels = numCh;
+        tempBuffer = std::make_unique<AudioBuffer<float>> (numChannels, maxBlock);
+        offline = anr == AlwaysNonRealtime::yes;
+        readers.clear(); data.clear(); seenVersion = -1;
+        for (auto* r : getPlaybackRegions())
+        {
+            auto* src = r->getAudioModification()->getAudioSource();
+            if (readers.count (src) != 0 || std::abs (src->getSampleRate() - sr) > 0.5) continue;   // the fallback only plays same-rate sources
+            auto reader = std::make_unique<ARAAudioSourceReader> (src);
+            readers[src] = offline ? std::unique_ptr<AudioFormatReader> (std::move (reader))
+                                   : std::make_unique<BufferingAudioReader> (reader.release(), *readAhead, jmax (4 * maxBlock, roundToInt (2.0 * sr)));
+        }
+        AM_LOG (Debug) << "renderer prepared " << sr << " Hz, block " << maxBlock << ", " << numCh << " ch" << (offline ? ", offline (render)" : "")
+                       << ", " << getPlaybackRegions().size() << " regions";
+    }
+
+    void releaseResources() override { readers.clear(); tempBuffer.reset(); data.clear(); }
+
+    bool processBlock (AudioBuffer<float>& buffer, AudioProcessor::Realtime realtime, const AudioPlayHead::PositionInfo& pos) noexcept override
+    {
+        buffer.clear();
+        const ScopedTryReadLock lk (lockRef);
+        if (! lk.isLocked() || ! pos.getIsPlaying()) return true;
+        refresh();
+
+        const int n = buffer.getNumSamples();
+        const int64 t0 = pos.getTimeInSamples().orFallback (0);
+        bool ok = true;
+        for (auto* r : getPlaybackRegions())
+        {
+            const double p0 = r->getStartInPlaybackTime() * sampleRate, p1 = p0 + r->getDurationInPlaybackTime() * sampleRate;
+            const int a = (int) jlimit<int64> (0, n, (int64) std::ceil (p0) - t0), b = (int) jlimit<int64> (0, n, (int64) std::ceil (p1) - t0);
+            if (b <= a) continue;
+            auto* src = r->getAudioModification()->getAudioSource();
+            const double s0 = r->getStartInAudioModificationTime() * sampleRate;
+            const double ratio = r->getDurationInPlaybackTime() > 0 ? r->getDurationInAudioModificationTime() / r->getDurationInPlaybackTime() : 1.0;
+
+            auto it = data.find (src);
+            if (it != data.end() && it->second != nullptr)
+            {
+                const auto& x = *it->second;
+                for (int i = a; i < b; ++i)
+                {
+                    const double sp = s0 + ((double) (t0 + i) - p0) * ratio;
+                    if (sp < 0 || sp >= (double) x.size() - 1) continue;
+                    const size_t k = (size_t) sp; const float f = (float) (sp - (double) k);
+                    const float l = x.L[k] + f * (x.L[k + 1] - x.L[k]), rr = x.R[k] + f * (x.R[k + 1] - x.R[k]);
+                    if (numChannels == 1) buffer.addSample (0, i, 0.5f * (l + rr));
+                    else { buffer.addSample (0, i, l); buffer.addSample (1, i, rr); }
+                }
+                continue;
+            }
+            // fallback: the host reader (same rate, no stretch)
+            auto rd = readers.find (src);
+            if (rd == readers.end() || src->getChannelCount() != numChannels || std::abs (ratio - 1.0) > 1.0e-4) { ok = false; continue; }
+            if (auto* bf = dynamic_cast<BufferingAudioReader*> (rd->second.get())) bf->setReadTimeout (realtime == AudioProcessor::Realtime::no ? 100 : 0);
+            const int64 from = (int64) std::llround (s0 + ((double) (t0 + a) - p0));
+            if (from < 0 || ! rd->second->read (tempBuffer.get(), 0, b - a, from, true, true)) { ok = false; continue; }
+            for (int c = 0; c < numChannels; ++c) buffer.addFrom (c, a, *tempBuffer, c, 0, b - a);
+        }
+        return ok;
+    }
+
+    using ARAPlaybackRenderer::processBlock;
+
+private:
+    // Picks up newly read sources. try_lock: never waits on the audio thread. (A buffer replaced after a rate change
+    // may be freed here: rare, and only then.)
+    void refresh()
+    {
+        const int v = store.version.load();
+        if (v == seenVersion || ! store.m.try_lock()) return;
+        std::map<ARAAudioSource*, SourceStore::Ptr> next;
+        if (std::abs (store.rate - sampleRate) < 0.5)
+            for (auto* r : getPlaybackRegions())
+            {
+                auto* src = r->getAudioModification()->getAudioSource();
+                auto it = store.byId.find (src->getPersistentID());
+                if (it != store.byId.end()) next[src] = it->second;
+            }
+        store.m.unlock();
+        data.swap (next); seenVersion = v;
+    }
+
+    struct ReadAhead final : public TimeSliceThread { ReadAhead() : TimeSliceThread ("AM ARA read-ahead") { startThread (Thread::Priority::high); } };
+    SourceStore& store;
+    ReadWriteLock& lockRef;
+    SharedResourcePointer<ReadAhead> readAhead;
+    std::map<ARAAudioSource*, std::unique_ptr<AudioFormatReader>> readers;
+    std::map<ARAAudioSource*, SourceStore::Ptr> data;
+    std::unique_ptr<AudioBuffer<float>> tempBuffer;
+    double sampleRate = 48000.0;
+    int numChannels = 2, seenVersion = -1;
+    bool offline = false;
+};
+
+//==============================================================================
+class AmDocumentController final : public ARADocumentControllerSpecialisation, private Timer
+{
+public:
+    AmDocumentController (const ARA::PlugIn::PlugInEntry* entry, const ARA::ARADocumentControllerHostInstance* instance)
+        : ARADocumentControllerSpecialisation (entry, instance)
+    {
+        initLog();
+        registry().add (this);
+        debounce.fn = [this] { queueSync (false); };
+        AM_LOG (Info) << "ARA document controller created";
+        MessageManager::callAsync ([this, alive = std::weak_ptr<bool> (aliveFlag)] { if (! alive.expired()) startTimer (1000); });
+    }
+
+    ~AmDocumentController() override
+    {
+        registry().remove (this);
+        aliveFlag.reset();
+        stopTimer(); debounce.stopTimer();
+        readPool.removeAllJobs (true, 10000);
+        worker.removeAllJobs (true, 60000);   // a running learn finishes its track first
+        AM_LOG (Info) << "ARA document controller destroyed";
+    }
+
+    // ------------------------------------------------------------ for the editor (message thread)
+    String statusText() { std::lock_guard<std::mutex> g (statusLock); return status; }
+    void relearnAll() { AM_LOG (Info) << "re-learn all requested (cache ignored)"; queueSync (true); }
+
+protected:
+    // ------------------------------------------------------------ model edits: snapshot the layout, debounce, sync
+    void willBeginEditing (ARADocument*) override { processLock.enterWrite(); }
+    void didEndEditing (ARADocument* doc) override
+    {
+        processLock.exitWrite();
+        auto L = buildLayout (doc);
+        if (L == lastLayout) return;
+        AM_LOG (Debug) << "layout changed: " << L.sessionTracks().size() << " session tracks (" << L.tracks.size() << " sequences)";
+        lastLayout = L;
+        { std::lock_guard<std::mutex> g (layoutLock); pendingLayout = std::move (L); }
+        kickDebounce();
+    }
+
+    void doUpdateAudioSourceContent (ARAAudioSource* s, ARAContentUpdateScopes scopes) override
+    {
+        if (! scopes.affectSamples()) return;
+        const auto id = s->getPersistentID();
+        ++contentRev[id]; store.erase (id);
+        AM_LOG (Info) << "source content changed: " << s->getName() << " (re-read)";
+        if (s->isSampleAccessEnabled()) requestReadSoon (s);
+    }
+
+    // ------------------------------------------------------------ reading
+    void didEnableAudioSourceSamplesAccess (ARAAudioSource* s, bool enable) override
+    {
+        if (enable) requestReadSoon (s);
+    }
+    void didAddAudioSourceToDocument (ARADocument*, ARAAudioSource* s) override { knownSources.insert (s); }
+    void willDestroyAudioSource (ARAAudioSource* s) override { knownSources.erase (s); progressOpen.erase (s); }
+
+    // ------------------------------------------------------------ renderers
+    ARAPlaybackRenderer* doCreatePlaybackRenderer() noexcept override { return new AmRenderer (getDocumentController(), store, processLock); }
+
+    // ------------------------------------------------------------ archive (the session state moves here in phase 6)
+    bool doStoreObjectsToStream (ARAOutputStream& out, const ARAStoreObjectsFilter*) noexcept override { return out.writeString ("Auto Malign ARA archive v0"); }
+    bool doRestoreObjectsFromStream (ARAInputStream& in, const ARARestoreObjectsFilter*) noexcept override { in.readString(); return ! in.failed(); }
+
+private:
+    // A debounce timer: restarts on every call, fires once 300 ms after the last.
+    struct Debounce final : public Timer { std::function<void()> fn; void timerCallback() override { stopTimer(); if (fn) fn(); } } debounce;
+
+    void kickDebounce()
+    {
+        if (MessageManager::getInstance()->isThisTheMessageThread()) { debounce.startTimer (kDebounceMs); return; }
+        MessageManager::callAsync ([this, alive = std::weak_ptr<bool> (aliveFlag)] { if (! alive.expired()) debounce.startTimer (kDebounceMs); });
+    }
+
+    sm::Layout buildLayout (ARADocument* doc)
+    {
+        sm::Layout L;
+        for (auto* q : doc->getRegionSequences<ARARegionSequence>())
+        {
+            sm::TrackInfo t;
+            const std::string raw = q->getName() != nullptr ? q->getName() : "";
+            t.order = (int) q->getOrderIndex();
+            t.name = sm::displayName (raw);
+            t.lane = sm::isLane (raw, t.order);
+            t.key = String::toHexString ((pointer_sized_int) q).toStdString();   // stable for the life of the sequence
+            for (auto* r : q->getPlaybackRegions<ARAPlaybackRegion>())
+            {
+                auto* src = r->getAudioModification()->getAudioSource();
+                sm::RegionInfo ri;
+                ri.sourceId = src->getPersistentID();
+                ri.sourceSig = std::to_string ((long long) src->getSampleCount()) + "@" + std::to_string ((int) std::lround (src->getSampleRate()));
+                if (auto c = contentRev.find (ri.sourceId); c != contentRev.end()) ri.sourceSig += "#" + std::to_string (c->second);
+                ri.srcStart = r->getStartInAudioModificationTime(); ri.srcDur = r->getDurationInAudioModificationTime();
+                ri.playStart = r->getStartInPlaybackTime();         ri.playDur = r->getDurationInPlaybackTime();
+                t.regions.push_back (ri);
+            }
+            std::sort (t.regions.begin(), t.regions.end(), [] (auto& a, auto& b) { return a.playStart < b.playStart; });
+            L.tracks.push_back (std::move (t));
+        }
+        return L;
+    }
+
+    // After the samples-access callback has returned: make the host reader on the message thread, read on a worker.
+    void requestReadSoon (ARAAudioSource* s)
+    {
+        MessageManager::callAsync ([this, s, alive = std::weak_ptr<bool> (aliveFlag)]
+        {
+            if (alive.expired() || knownSources.count (s) == 0 || ! s->isSampleAccessEnabled()) return;
+            int rate = store.getRate();
+            if (rate <= 0) { rate = gHostRate.load() > 0 ? gHostRate.load() : (int) std::lround (s->getSampleRate()); store.reset (rate); AM_LOG (Info) << "session rate " << rate << " Hz"; }
+            const std::string id = s->getPersistentID(), name = s->getName() != nullptr ? s->getName() : "(no name)";
+            const String path = pathFromPersistentId (id);
+            const int gen = ++readGen[id];
+            const int64 srcCount = (int64) s->getSampleCount(); const double srcRate = s->getSampleRate();
+            ++readsPending;
+            if (progressOpen.insert (s).second) s->notifyAnalysisProgressStarted();
+            std::shared_ptr<ARAAudioSourceReader> reader (new ARAAudioSourceReader (s), [] (ARAAudioSourceReader* r) { MessageManager::callAsync ([r] { delete r; }); });
+            readPool.addJob ([this, reader, id, name, path, rate, gen, srcCount, srcRate, alive = std::weak_ptr<bool> (aliveFlag)]
+            {
+                struct Done { std::weak_ptr<bool> a; std::atomic<int>& n; ~Done() { if (! a.expired()) --n; } } done { alive, readsPending };
+                double msRead = 0, msRs = 0;
+                AudioFormatManager fm; fm.registerBasicFormats();
+                std::unique_ptr<AudioFormatReader> fr (File::isAbsolutePath (path) && File (path).existsAsFile() ? fm.createReaderFor (File (path)) : nullptr);
+                // The file is much faster than the host reader, but only exact: same length and rate as the ARA source
+                // (an MP3 decoder that keeps the encoder delay would shift the audio, and then the lengths differ).
+                const bool fileExact = fr != nullptr && fr->lengthInSamples == srcCount && std::abs (fr->sampleRate - srcRate) < 0.5;
+                String why, how = fileExact ? "file" : "ARA";
+                SourceStore::Ptr p = fileExact ? readAll (*fr, rate, why, msRead, msRs) : nullptr;
+                if (p == nullptr) { how = "ARA"; p = readAll (*reader, rate, why, msRead, msRs); }
+                if (p == nullptr && fr != nullptr)
+                {
+                    AM_LOG (Warn) << "ARA read failed for " << name << " (" << why << "), using the file (length " << (int64) fr->lengthInSamples << " vs " << srcCount << ")";
+                    how = "file (inexact)"; p = readAll (*fr, rate, why, msRead, msRs);
+                }
+                if (alive.expired()) return;
+                if (p == nullptr) { AM_LOG (Error) << "cannot read " << name << ": " << why; return; }
+                const double secs = (double) p->size() / rate;
+                const bool kept = store.put (id, p, rate);
+                AM_LOG (Info) << "read " << name << " via " << how << ": " << secs << " s, " << srcRate << " Hz"
+                              << (std::abs (srcRate - rate) > 0.5 ? " -> " + String (rate) + " Hz" : String()) << " | read " << (int) msRead << " ms ("
+                              << (int) (secs / jmax (0.001, msRead / 1000.0)) << "x realtime), resample " << (int) msRs << " ms"
+                              << (kept ? "" : " | dropped: the session rate changed meanwhile")
+                              << (how == "ARA" && fr != nullptr ? " | file length " + String ((int64) fr->lengthInSamples) + " vs " + String (srcCount) : String());
+                if (kept) MessageManager::callAsync ([this, gen, id, alive] { if (! alive.expired() && readGen[id] == gen) kickDebounce(); });
+            });
+        });
+    }
+
+    // Once a second: follow the host rate, and close the host's analysis progress for sources read and learned.
+    void timerCallback() override
+    {
+        const int host = gHostRate.load(), rate = store.getRate();
+        if (host > 0 && rate > 0 && host != rate)
+        {
+            AM_LOG (Info) << "host rate " << host << " Hz differs from the session's " << rate << " Hz: reading again";
+            store.reset (host);
+            for (auto* s : knownSources) if (s->isSampleAccessEnabled()) requestReadSoon (s);
+        }
+        if (! syncBusy.load())
+            for (auto it = progressOpen.begin(); it != progressOpen.end();)
+            {
+                if (store.has ((*it)->getPersistentID())) { (*it)->notifyAnalysisProgressCompleted(); it = progressOpen.erase (it); }
+                else ++it;
+            }
+    }
+
+    // ------------------------------------------------------------ the session (worker thread only)
+    void queueSync (bool force)
+    {
+        if (force) forceNext = true;
+        if (syncQueued.exchange (true)) return;   // the queued one will see the latest layout
+        syncBusy = true;
+        worker.addJob ([this]
+        {
+            syncQueued = false;
+            sm::Layout L; { std::lock_guard<std::mutex> g (layoutLock); L = pendingLayout; }
+            sync (L, forceNext.exchange (false));
+            syncBusy = syncQueued.load();
+        });
+    }
+
+    struct Cur { int rate = 0; size_t length = 0; std::vector<std::string> keys, cacheKeys, how; std::vector<bool> ready; std::vector<sm::TrackInfo> tracks; };
+
+    void sync (const sm::Layout& L, bool force)
+    {
+        const int rate = store.getRate();
+        const auto tracks = L.sessionTracks();
+        if (rate <= 0 || tracks.empty()) { publish (L, rate <= 0 ? "waiting for audio" : "no clips with Auto Malign"); return; }
+        const size_t len = L.length (rate);
+        const auto t0 = Time::getMillisecondCounterHiRes();
+
+        std::map<std::string, SourceStore::Ptr> srcs;
+        for (auto* t : tracks) for (auto& r : t->regions) if (! srcs.count (r.sourceId)) srcs[r.sourceId] = store.get (r.sourceId);
+        auto lookup = [&] (const std::string& id) -> const st::Stereo* { auto it = srcs.find (id); return it == srcs.end() ? nullptr : it->second.get(); };
+
+        Cur nx; nx.rate = rate; nx.length = len;
+        for (auto* t : tracks)
+        {
+            nx.keys.push_back (t->key); nx.cacheKeys.push_back (sm::cacheKey (*t, rate)); nx.tracks.push_back (*t);
+            bool ready = true; for (auto& r : t->regions) ready &= srcs[r.sourceId] != nullptr;
+            nx.ready.push_back (ready);
+        }
+        nx.how.assign (tracks.size(), "unchanged");
+        // Learning silence and then re-learning each track as its audio arrives costs double: wait for the reads.
+        const int ready = (int) std::count (nx.ready.begin(), nx.ready.end(), true);
+        if (ready < (int) tracks.size() && readsPending.load() > 0 && ! force)
+        { publish (L, "reading audio: " + String (ready) + "/" + String ((int) tracks.size()) + " tracks ready"); return; }
+        const bool structural = force || rate != cur.rate || len != cur.length || nx.keys != cur.keys;
+
+        if (structural)
+        {
+            std::vector<st::Stereo> audio; std::vector<st::TrackState> states;
+            int stretched = 0;
+            for (size_t i = 0; i < tracks.size(); ++i)
+            {
+                audio.push_back (sm::assemble (*tracks[i], lookup, rate, len, nullptr, &stretched));
+                st::TrackState ts;
+                const auto old = std::find (cur.keys.begin(), cur.keys.end(), tracks[i]->key);
+                if (old != cur.keys.end() && (size_t) (old - cur.keys.begin()) < studio.state.tracks.size()) ts = studio.state.tracks[(size_t) (old - cur.keys.begin())];
+                else ts.role = st::Studio::roleFromName (tracks[i]->name);
+                if (ts.ref >= 0) ts.ref = -1;   // indices changed; doubles detection sets it again
+                ts.name = tracks[i]->name; ts.path = tracks[i]->regions.front().sourceId;
+                states.push_back (ts);
+            }
+            if (stretched) AM_LOG (Warn) << stretched << " stretched/warped region(s): varispeeded to fit for learning (approximate)";
+            studio.setSession (std::move (audio), std::move (states), rate);
+            std::vector<bool> hit (tracks.size(), false);
+            for (size_t i = 0; i < tracks.size(); ++i)
+            {
+                if (force || ! nx.ready[i]) { nx.how[i] = nx.ready[i] ? "learned" : "learned (waiting for audio)"; continue; }
+                st::TrackLearn f;
+                if (sm::loadFrames (cacheFile (nx.cacheKeys[i]), f) && f.sr == rate && sm::fitFrames (f, len))
+                { studio.learned[i] = std::move (f); hit[i] = true; nx.how[i] = "cache"; }
+                else nx.how[i] = "learned";
+            }
+            if (force) for (auto& k : cur.cacheKeys) std::remove (cacheFile (k).c_str());
+            setProgress ("learning");
+            studio.learnMissing ([this] (size_t d, size_t n) { setProgress ("learning " + String ((int) d) + "/" + String ((int) n)); });
+            for (size_t i = 0; i < tracks.size(); ++i)
+                if (nx.ready[i] && ! hit[i]) sm::saveFrames (cacheFile (nx.cacheKeys[i]), studio.learned[i]);
+        }
+        else
+        {
+            for (size_t i = 0; i < tracks.size(); ++i)
+            {
+                if (nx.cacheKeys[i] == cur.cacheKeys[i] && nx.ready[i] == cur.ready[i]) { nx.how[i] = cur.how[i]; studio.state.tracks[i].name = tracks[i]->name; continue; }
+                studio.replaceTrackAudio (i, sm::assemble (*tracks[i], lookup, rate, len));
+                studio.state.tracks[i].name = tracks[i]->name;
+                st::Range r = (nx.ready[i] && cur.ready[i]) ? sm::changedRange (cur.tracks[i], *tracks[i], rate) : st::Range { 0, len };
+                if (r.len() > 0)
+                {
+                    setProgress ("re-learning " + String (tracks[i]->name));
+                    studio.relearnSection (r, (int) i);
+                    nx.how[i] = r.len() == len ? "re-learned" : "re-learned " + String (r.a / (double) rate, 1).toStdString() + "-" + String (r.b / (double) rate, 1).toStdString() + " s";
+                }
+                if (nx.ready[i]) sm::saveFrames (cacheFile (nx.cacheKeys[i]), studio.learned[i]);
+            }
+        }
+        cur = std::move (nx);
+        publish (L, structural ? (force ? "re-learned all" : "rebuilt") : "updated", Time::getMillisecondCounterHiRes() - t0);
+    }
+
+    void setProgress (const String& p) { std::lock_guard<std::mutex> g (statusLock); progress = p; status = header() + "  |  " + p + "\n" + table; }
+    String header() const { return "Auto Malign ARA " + String (kVersion) + "  |  debug view (phase 2: learning; processing comes in phase 3)"; }
+
+    void publish (const sm::Layout& L, const String& what, double ms = 0)
+    {
+        String t;
+        const size_t lanes = (size_t) std::count_if (L.tracks.begin(), L.tracks.end(), [] (auto& x) { return x.lane; });
+        t << "session: " << (int) cur.keys.size() << " tracks, " << String (cur.length / (double) jmax (1, cur.rate), 0) << " s at " << cur.rate << " Hz"
+          << (lanes ? ", " + String ((int) lanes) + " take lane(s) not in the session" : String())
+          << "  |  tempo " << String (studio.bpm(), 1) << " BPM, key " << studio.key().name() << "\n\n";
+        static const char* rn[] = { "other", "lead", "double", "beat", "return" };
+        for (size_t i = 0; i < cur.keys.size() && i < studio.state.tracks.size() && i < studio.learned.size(); ++i)
+        {
+            const auto& s = studio.state.tracks[i]; const auto& l = studio.learned[i];
+            String role = rn[jlimit (0, 4, s.role)];
+            if (s.role == st::TrackState::Double && s.ref >= 0 && (size_t) s.ref < studio.state.tracks.size()) role << " of " << studio.state.tracks[(size_t) s.ref].name;
+            t << String ((int) i + 1).paddedLeft (' ', 2) << "  " << String (s.name).paddedRight (' ', 22).substring (0, 22) << "  "
+              << String ((int) cur.tracks[i].regions.size()).paddedLeft (' ', 3) << " clips  " << role.paddedRight (' ', 18) << "  "
+              << String ((int) l.phrases.size()).paddedLeft (' ', 4) << " phrases " << String ((int) l.onsets.size()).paddedLeft (' ', 5) << " onsets  "
+              << String ((int) std::lround (100 * l.activeShare())).paddedLeft (' ', 3) << "% active  " << cur.how[i] << "\n";
+        }
+        AM_LOG (Info) << "sync: " << what << " in " << (int) ms << " ms";
+        std::lock_guard<std::mutex> g (statusLock);
+        table = t; progress = what + (ms > 0 ? " in " + String ((int) ms) + " ms" : String());
+        status = header() + "  |  " + progress + "\n" + table;
+    }
+
+    // members (the worker is declared last: destroyed first)
+    std::shared_ptr<bool> aliveFlag = std::make_shared<bool> (true);
+    ReadWriteLock processLock;
+    SourceStore store;
+    std::set<ARAAudioSource*> knownSources, progressOpen;
+    std::map<std::string, int> contentRev, readGen;
+    sm::Layout lastLayout, pendingLayout;
+    std::mutex layoutLock, statusLock;
+    String status = header() + "  |  waiting for clips", progress, table;
+    std::atomic<int> readsPending { 0 };
+    std::atomic<bool> syncQueued { false }, syncBusy { false }, forceNext { false };
+    st::Studio studio;   // worker thread only
+    Cur cur;             // worker thread only
+    ThreadPool readPool { ThreadPoolOptions{}.withThreadName ("AM ARA reader").withNumberOfThreads (1) };
+    ThreadPool worker { ThreadPoolOptions{}.withThreadName ("AM ARA learner").withNumberOfThreads (1) };
+};
+
+//==============================================================================
+class AmProcessor final : public AudioProcessor, public AudioProcessorARAExtension
+{
+public:
+    AmProcessor() : AudioProcessor (BusesProperties().withInput ("Input", AudioChannelSet::stereo(), true).withOutput ("Output", AudioChannelSet::stereo(), true)) { initLog(); }
+
+    bool isAra() const { return isPlaybackRenderer() || isEditorRenderer() || isEditorView(); }
+
+    void prepareToPlay (double sr, int block) override
+    {
+        gHostRate = (int) std::lround (sr);
+        prepareToPlayForARA (sr, block, getMainBusNumOutputChannels(), getProcessingPrecision());
+    }
+    void releaseResources() override { releaseResourcesForARA(); }
+    bool isBusesLayoutSupported (const BusesLayout& l) const override
+    {
+        const auto out = l.getMainOutputChannelSet();
+        return (out == AudioChannelSet::mono() || out == AudioChannelSet::stereo()) && l.getMainInputChannelSet() == out;
+    }
+    void processBlock (AudioBuffer<float>& buffer, MidiBuffer&) override
+    {
+        ScopedNoDenormals nd;
+        if (isPlaybackRenderer()) processBlockForARA (buffer, isRealtime(), getPlayHead());
+        // a plain instance (the track device, or the master): the input passes through
+    }
+    using AudioProcessor::processBlock;
+
+    double getTailLengthSeconds() const override { double t = 0; return getTailLengthSecondsForARA (t) ? t : 0.0; }
+    const String getName() const override { return "Auto Malign ARA"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const String&) override {}
+    void getStateInformation (MemoryBlock&) override {}
+    void setStateInformation (const void*, int) override {}
+    bool hasEditor() const override { return true; }
+    AudioProcessorEditor* createEditor() override;
+};
+
+//==============================================================================
+// Debug view: session status, the track table, and the live log.
+class AmEditor final : public AudioProcessorEditor, public AudioProcessorEditorARAExtension, private Timer
+{
+public:
+    explicit AmEditor (AmProcessor& p) : AudioProcessorEditor (&p), AudioProcessorEditorARAExtension (&p), proc (p)
+    {
+        for (auto* t : { &table, &logView })
+        {
+            t->setMultiLine (true); t->setReadOnly (true); t->setScrollbarsShown (true);
+            t->setFont (FontOptions (Font::getDefaultMonospacedFontName(), 12.0f, Font::plain));
+            addAndMakeVisible (*t);
+        }
+        for (auto* b : { &relearn, &openCache, &openLog, &copyLog }) addAndMakeVisible (*b);
+        relearn.onClick   = [] { if (auto* d = registry().first()) d->relearnAll(); };
+        openCache.onClick = [] { cacheDir().revealToUser(); };
+        openLog.onClick   = [] { logDir().getChildFile ("ara-log.txt").startAsProcess(); };
+        copyLog.onClick   = [] { SystemClipboard::copyTextToClipboard (String (st::Log::get().all())); };
+        setResizable (true, false);
+        setSize (980, 560);
+        startTimer (400);
+        timerCallback();
+    }
+
+    void paint (Graphics& g) override { g.fillAll (Colour (0xff15171a)); }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (8);
+        auto top = r.removeFromTop (28);
+        for (auto* b : { &relearn, &openCache, &openLog, &copyLog }) { b->setBounds (top.removeFromLeft (140)); top.removeFromLeft (6); }
+        r.removeFromTop (6);
+        table.setBounds (r.removeFromTop (r.getHeight() * 2 / 5));
+        r.removeFromTop (6);
+        logView.setBounds (r);
+    }
+
+private:
+    void timerCallback() override
+    {
+        auto* d = registry().first();
+        const String where = proc.isAra() ? "This window: a clip (ARA). It feeds the session.\n"
+                                          : "This window: a track device (pass-through; it does not learn or process clips). Clips join the session through Clip View > ARA.\n";
+        const String s = where + (d != nullptr ? d->statusText()
+                                               : String ("No clips yet. In Live 13 (Arrangement): select an audio clip, open Clip View, and choose Auto Malign ARA in its ARA slot. Do this for every clip that should be in the session."));
+        if (s != shownStatus) { shownStatus = s; table.setText (s, false); }
+        std::vector<std::string> lines;
+        serial = st::Log::get().since (serial, lines);
+        if (! lines.empty())
+        {
+            logView.moveCaretToEnd();
+            String add; for (auto& l : lines) add << l << "\n";
+            logView.insertTextAtCaret (add);
+            if (logView.getTotalNumChars() > 400000) logView.setText (logView.getText().getLastCharacters (200000), false);
+        }
+    }
+
+    AmProcessor& proc;
+    TextEditor table, logView;
+    TextButton relearn { "Re-learn all" }, openCache { "Open cache folder" }, openLog { "Open log file" }, copyLog { "Copy log" };
+    String shownStatus;
+    long serial = 0;
+};
+
+AudioProcessorEditor* AmProcessor::createEditor() { return new AmEditor (*this); }
+
+} // namespace amara
+
+//==============================================================================
+const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory()
+{
+    return juce::ARADocumentControllerSpecialisation::createARAFactory<amara::AmDocumentController>();
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new amara::AmProcessor(); }
