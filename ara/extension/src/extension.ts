@@ -8,11 +8,12 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as dgram from "node:dgram";   // static: the Extension host has no dynamic import()
 import { initialize, AudioTrack, MidiTrack, Track, type ActivationContext, type Device, type DeviceParameter } from "@ableton-extensions/sdk";
 
 type V = "1.0.0";
 const PORT = 47864;
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 
 export function activate(activation: ActivationContext) {
   const api = initialize(activation, "1.0.0");
@@ -28,7 +29,6 @@ export function activate(activation: ActivationContext) {
   let send: (msg: Record<string, unknown>) => void = () => {};
   const ipcReady = (async () => {
     try {
-      const dgram = await import("node:dgram");
       const sock = dgram.createSocket("udp4");
       sock.on("error", (e) => { status.udpError = String(e); void saveStatus(); });
       send = (msg) => {

@@ -41,6 +41,8 @@ class AutoMalign(ControlSurface):
 
     def disconnect(self):
         for t, cb in list(self._solo_cbs.values()):
+            if t is None:
+                continue
             try:
                 t.remove_solo_listener(cb)
             except Exception:
@@ -95,8 +97,13 @@ class AutoMalign(ControlSurface):
     def _solo_text(self):
         parts, anyc = [], False
         for label, t in self._all_tracks():
-            s = bool(getattr(t, "solo", False))
-            m = bool(getattr(t, "muted_via_solo", False))
+            if label == "Main":  # the main track has no solo; Live raises (not AttributeError) on access
+                continue
+            try:
+                s = bool(t.solo)
+                m = bool(t.muted_via_solo)
+            except Exception:
+                continue
             anyc = anyc or s
             if s or m:
                 parts.append("%s: solo=%d mutedViaSolo=%d" % (label, s, m))
@@ -108,13 +115,14 @@ class AutoMalign(ControlSurface):
     def _probe_tick(self):
         for label, t in self._all_tracks():
             key = id(t)
-            if key not in self._solo_cbs and hasattr(t, "add_solo_listener"):
-                cb = lambda: self._on_solo()
-                try:
-                    t.add_solo_listener(cb)
-                    self._solo_cbs[key] = (t, cb)
-                except Exception:
-                    pass
+            if label == "Main" or key in self._solo_cbs:
+                continue
+            cb = lambda: self._on_solo()
+            try:
+                t.add_solo_listener(cb)
+                self._solo_cbs[key] = (t, cb)
+            except Exception:
+                self._solo_cbs[key] = (None, None)  # don't retry every tick
         if self._tick % 20:
             return
         lines = []
