@@ -1,6 +1,6 @@
 {
   "name": "auto-malign-set-dump",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "main": "dist/extension.js",
   "scripts": {
@@ -9,10 +9,10 @@
     "package": "tsx build.ts --production && ableton-extensions-cli package"
   },
   "dependencies": {
-    "@ableton-extensions/sdk": "file:../../ableton-extensions-sdk-1.0.0-beta.1.tgz"
+    "@ableton-extensions/sdk": "file:../../../sdk/ableton-extensions-sdk-1.0.0-beta.1.tgz"
   },
   "devDependencies": {
-    "@ableton-extensions/cli": "file:../../ableton-extensions-cli-1.0.0-beta.1.tgz",
+    "@ableton-extensions/cli": "file:../../../sdk/ableton-extensions-cli-1.0.0-beta.1.tgz",
     "esbuild": "0.28.1",
     "tsx": "^4.19.0",
     "typescript": "^5.9.3",

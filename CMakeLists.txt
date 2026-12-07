@@ -184,3 +184,9 @@ option(ALIGNMALIGN_BUILD_ARA "Build the Auto Malign ARA plugin (fetches the ARA 
 if(ALIGNMALIGN_BUILD_ARA)
   include(ara/plugin/ara_plugin.cmake)
 endif()
+
+# ---------------------------------------------------------------- Probe4 (milestone 4.0 probes, Live 13): see docs/PROBE4.md
+option(ALIGNMALIGN_BUILD_PROBE4 "Build the Auto Malign Probe4 plugin" ON)
+if(ALIGNMALIGN_BUILD_PROBE4)
+  include(probe4/probe4.cmake)
+endif()
