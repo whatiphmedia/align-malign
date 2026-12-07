@@ -13,14 +13,18 @@ The probe doesn't change the sound except "Latency", which delays its own output
   Settings → Link, Tempo & MIDI → Control Surface: pick "AutoMalign" (if already picked: None, then back).
 
 ## Set (44.1 kHz, any buffer to start)
-Five Probe4 instances. Rename each device (right-click → Rename) so the steps below are unambiguous.
-- **Track 1 "A":** an audio clip with clear transients (a drum loop or the Cannonball lead), at bar 1. Device: Probe4 renamed **A-obs** (Latency 0).
-- **Track 2 "B":** the *same* clip at the same position. Devices in order: Probe4 renamed **B-lat** (Latency **4096**), then Probe4 renamed **B-obs** (Latency 0).
-- **Group "G":** select A and B, Ctrl+G. On the group track: Probe4 renamed **G-obs** (Latency 0).
-- **Main:** Probe4 renamed **Main-obs** (Latency 0).
-- A send from A to Return A at any amount (routing check only).
+Rename the **tracks** (not clips, not devices): the summary labels each probe by its track name.
 
-Note: B-lat is the latency source and the bypass subject. The four "-obs" instances only observe.
+| Track (rename to) | Content | Probe4 devices, in order |
+|---|---|---|
+| **A** (audio) | a clip with clear hits (drum loop or the Cannonball lead) at bar 1 | Probe4, Latency 0 |
+| **B** (audio) | a copy of the same clip at the same position | 1st Probe4: Latency **4096** ("B-lat") · 2nd Probe4: Latency 0 |
+| **G** (group: select A and B, Ctrl+G) | none | Probe4, Latency 0 |
+| **Main** | none | Probe4, Latency 0 |
+
+Plus a send from A to Return A at any amount (routing check only).
+
+Note: "B-lat" below = the **first** Probe4 on track B. It's the only device you change during the runs; the other four just observe.
 
 ## Runs (play from bar 1 for about 8 s each, then Stop and wait 2 s)
 1. **Action:** play. (Baseline.)
