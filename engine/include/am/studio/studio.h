@@ -305,10 +305,13 @@ private:
         }
     }
 public:
-    // Role tags in a track name: [lead] [double] [harmony] (or [vocal]) [beat] [fx] (printed effect) [return] (real return track). -1 = no tag.
+    // Role tags in a track name: [lead] [double] [harmony] (or [vocal]) [beat] [fx] (printed effect) [return] (real return track),
+    // or a name that is exactly one of those words. -1 = no tag.
     // A [double] is attached to the lead it matches best; [harmony] is a vocal that is never grouped as a double.
     static int roleTag(std::string n) {
         for (auto& c : n) c = (char)std::tolower((unsigned char)c);
+        // a name that is exactly a role word counts as its tag too (an explicit label, not a guess): "lead", "double", "fx"...
+        { std::string w = n; w.erase(0, w.find_first_not_of(" \t")); w.erase(w.find_last_not_of(" \t") + 1); for (const char* r : { "lead", "double", "harmony", "vocal", "other", "beat", "fx", "return" }) if (w == r) { n += " [" + w + "]"; break; } }
         auto has = [&](const char* k) { return n.find(k) != std::string::npos; };
         if (has("[lead")) return TrackState::Lead; if (has("[double")) return TrackState::Double; if (has("[harmony") || has("[vocal") || has("[other")) return TrackState::Other;
         if (has("[beat")) return TrackState::Beat; if (has("[return")) return TrackState::Return; if (has("[fx")) return TrackState::PrintedFx; return -1;

@@ -2,7 +2,7 @@
 include(${CMAKE_CURRENT_LIST_DIR}/../ara_sdk.cmake)
 
 juce_add_plugin(AutoMalignARA
-  VERSION 0.1.7
+  VERSION 0.1.8
   COMPANY_NAME "KracKill$"
   BUNDLE_ID com.whatiphmedia.automalignara
   PLUGIN_MANUFACTURER_CODE Wiph
