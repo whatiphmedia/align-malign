@@ -87,7 +87,7 @@ jobs:
           Copy-Item docs/ARA-PLUGIN.md "dist/ARA-PLUGIN.md"
           New-Item -ItemType Directory -Force "dist/Probe4" | Out-Null
           $p4 = "build/AMProbe4_artefacts/Release/VST3/Auto Malign Probe4.vst3"
-          if (Test-Path $p4) { Copy-Item -Recurse $p4 "dist/Probe4/Auto Malign Probe4.vst3" -Force; Copy-Item docs/PROBE4.md "dist/Probe4/PROBE4.md" }
+          if (Test-Path $p4) { Copy-Item -Recurse $p4 "dist/Probe4/Auto Malign Probe4.vst3" -Force; Copy-Item docs/PROBE4.md "dist/Probe4/PROBE4.md"; Copy-Item probe4/install-probe4.bat "dist/Probe4/install-probe4.bat" }
           Compress-Archive -Path dist/* -DestinationPath AutoMalign-Windows-x64.zip -Force
 
       - uses: actions/upload-artifact@v4

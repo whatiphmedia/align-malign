@@ -5,11 +5,12 @@ delay compensation, P3 Link ID → track mapping, P4 cross-track timing (minimum
 The probe doesn't change the sound except "Latency", which delays its own output by that many samples.
 
 ## Install
-- **Action:** copy `Probe4/Auto Malign Probe4.vst3` to `C:\Program Files\Common Files\VST3\`, then rescan plug-ins in Live.
-- **Action:** install the Extension `auto-malign-set-dump-0.3.0.ablx` (sent separately in chat: the SDK may not go in this public repo, so CI cannot build it) (drop it on Settings → Extensions; it replaces 0.2).
-- **Action:** install the updated control surface script: copy `Ableton Live control surface/AutoMalign/__init__.py` over
-  `Documents\Ableton\User Library\Remote Scripts\AutoMalign\__init__.py`. In Settings → Link, Tempo & MIDI → Control Surface,
-  pick "AutoMalign" (if it's already picked, switch it to None and back so the new script loads).
+- **Action:** close Live. Put `auto-malign-set-dump-0.3.0.ablx` (sent in chat) in this `Probe4` folder or leave it in Downloads.
+- **Action:** double-click `install-probe4.bat` (say Yes to the admin prompt). It copies the probe plugin to
+  `C:\Program Files\Common Files\VST3\`, the updated control surface script to
+  `Documents\Ableton\User Library\Remote Scripts\AutoMalign\`, and opens Explorer on the .ablx.
+- **Action:** open Live. Settings → Extensions: drag the .ablx onto that page (replaces 0.2).
+  Settings → Link, Tempo & MIDI → Control Surface: pick "AutoMalign" (if already picked: None, then back).
 
 ## Set (44.1 kHz, any buffer to start)
 Five Probe4 instances. Rename each device (right-click → Rename) so the steps below are unambiguous.
