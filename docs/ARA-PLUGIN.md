@@ -1,4 +1,4 @@
-# Auto Malign ARA 0.1.8 (ARA phase 3: processing + playback)
+# Auto Malign ARA 0.1.9 (ARA phase 3: processing + playback)
 
 What it does now: learns every clip that uses it, as one session, and **plays the processed session**. Clips on Double tracks play flam-fixed and split. With Pocket on, Beat tracks play pocketed. Other clips play dry, resampled to the set's rate. The session effects (reverb, delay, throws, freeze...) play on the Main track device.
 

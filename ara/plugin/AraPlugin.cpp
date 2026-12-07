@@ -33,7 +33,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.1.8";
+static const char* kVersion = "0.1.9";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -367,6 +367,7 @@ public:
         stopTimer(); debounce.stopTimer();
         readPool.removeAllJobs (true, 10000);
         worker.removeAllJobs (true, 60000);   // a running learn finishes its track first
+        gBusy -= myBusy.exchange (0);         // jobs removed unrun never released their count (an export then waited 20 s)
         AM_LOG (Info) << "ARA document controller destroyed";
     }
 
@@ -580,28 +581,32 @@ private:
     {
         if (force) forceNext = true;
         if (syncQueued.exchange (true)) return;   // the queued one will see the latest layout
-        syncBusy = true; ++gBusy;
+        syncBusy = true; busy (+1);
         worker.addJob ([this]
         {
             syncQueued = false;
             sm::Layout L; { std::lock_guard<std::mutex> g (layoutLock); L = pendingLayout; }
             sync (L, forceNext.exchange (false));
             renderAndPublish();
-            syncBusy = syncQueued.load(); --gBusy;
+            syncBusy = syncQueued.load(); busy (-1);
         });
     }
     // A settings edit (or nothing: just re-render), then one render for all edits queued meanwhile.
     void queueEdit (std::function<void()> edit, bool render = true)
     {
-        ++gBusy;
+        busy (+1);
         worker.addJob ([this, edit, render]
         {
             if (edit) edit();
             mirrorState();
-            if (render && ! renderQueued.exchange (true)) worker.addJob ([this] { renderQueued = false; renderAndPublish(); --gBusy; });   // carries this job's count
-            else --gBusy;
+            if (render && ! renderQueued.exchange (true)) worker.addJob ([this] { renderQueued = false; renderAndPublish(); busy (-1); });   // carries this job's count
+            else busy (-1);
         });
     }
+
+    // work queued or running here; gBusy is the sum over all controllers (an offline render waits for it)
+    std::atomic<int> myBusy { 0 };
+    void busy (int d) { myBusy += d; gBusy += d; }
 
     void mirrorState() { std::lock_guard<std::mutex> g (statusLock); mirror = studio.state; }
 
