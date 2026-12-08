@@ -82,8 +82,8 @@ class Song(object):
     def delete_return_track(self, i):
         del self.return_tracks[i]
 
-    def group_tracks(self, tracks):  # stands in for Ctrl+G
-        g = Track("Group", self)
+    def group_tracks(self, tracks):  # stands in for Ctrl+G (Live names the group "1-Group")
+        g = Track("1-Group", self)
         g.is_foldable = True
         self.tracks.insert(self.tracks.index(tracks[0]), g)
         for t in tracks:

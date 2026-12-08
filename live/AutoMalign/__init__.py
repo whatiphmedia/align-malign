@@ -20,7 +20,7 @@ try:
 except ImportError:  # very old Live
     ControlSurface = object
 
-SCRIPT_VERSION = "4.1b.1"
+SCRIPT_VERSION = "4.1b.2"
 PORT = 47863
 CMD_PORT = 47865  # milestone 4.1b: test-automation command port (tools/live_test_runner.py)
 PROBE_PORT = 47864  # milestone 4.0 probe (Auto Malign Probe4): solo via listeners + output routing
@@ -122,11 +122,18 @@ class _Commands(object):
                [(t, "return", i) for i, t in enumerate(song.return_tracks)] + [(song.master_track, "main", 0)]
 
     def _track(self, ref):
+        if isinstance(ref, dict) and "group_of" in ref:  # the group a track sits in (after a manual Ctrl+G)
+            t = self._track(ref["group_of"])
+            if not t.is_grouped:
+                raise ValueError("track %r is not in a group" % ref["group_of"])
+            return t.group_track
         if isinstance(ref, int):
             return self.song().tracks[ref]
         if str(ref).lower() in ("main", "master"):
             return self.song().master_track
         hits = [t for t, kind, _ in self._tracks_all() if kind != "main" and t.name == ref]
+        if not hits:  # Live prefixes return names with their letter ("A-Return A")
+            hits = [t for t, kind, _ in self._tracks_all() if kind == "return" and t.name.split("-", 1)[-1] == ref]
         if len(hits) != 1:
             raise ValueError("track %r: %d matches" % (ref, len(hits)))
         return hits[0]
@@ -258,6 +265,8 @@ class _Commands(object):
         song, idx = self.song(), a.get("send")
         if not isinstance(idx, int):
             names = [r.name for r in song.return_tracks]
+            if idx not in names:
+                names = [n.split("-", 1)[-1] for n in names]
             if idx not in names:
                 raise ValueError("return %r not found (has: %s)" % (idx, ", ".join(names)))
             idx = names.index(idx)
@@ -522,7 +531,7 @@ class AutoMalign(_Commands, ControlSurface):
 
     def _probe_tick(self):
         for label, t in self._all_tracks():
-            key = id(t)
+            key = label
             if label == "Main" or key in self._solo_cbs:
                 continue
             cb = lambda: self._on_solo()

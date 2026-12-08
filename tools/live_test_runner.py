@@ -337,6 +337,8 @@ def find_plan(arg):
         raise SystemExit("plan %r not found" % arg)
     if not plans:
         raise SystemExit("no plans found in %s" % " or ".join(plan_dirs()))
+    if len(plans) == 1:
+        return plans[0]
     for k, p in enumerate(plans, 1):
         try:
             with open(p, encoding="utf-8") as f:

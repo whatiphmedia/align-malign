@@ -1,6 +1,6 @@
 {
   "title": "Milestone 4.0 probes P1-P4 (Probe4), automated replay",
-  "min_script": "4.1b.1",
+  "min_script": "4.1b.2",
   "steps": [
     {"prompt": "Live was started fresh for this test (Probe4 keeps numbers per Live session), File > New Live Set is open (empty), sample rate 44.1 kHz, Settings > Audio > buffer size 1024.", "label": "fresh Live, new set, 44.1 kHz, buffer 1024"},
     {"input": "clip", "type": "file", "text": "A WAV/AIFF with clear hits (a drum loop or the Cannonball lead), drag it here"},
@@ -15,7 +15,8 @@
     {"cmd": "clip.load_audio", "args": {"track": "B", "path": "${clip}", "beat": 0},
      "fallback_prompt": "Drag ${clip} onto track B in the Arrangement at bar 1."},
     {"cmd": "track.group", "args": {"tracks": ["A", "B"], "name": "G"},
-     "fallback_prompt": "Select tracks A and B, press Ctrl+G, rename the new group track to G."},
+     "fallback_prompt": "Click track A, Shift+click track B, press Ctrl+G (the runner names the group)."},
+    {"cmd": "track.rename", "args": {"track": {"group_of": "A"}, "name": "G"}},
     {"cmd": "device.load", "args": {"track": "A", "name": "Auto Malign Probe4"}, "required": true,
      "fallback_prompt": "Put one Auto Malign Probe4 on A, two on B, one on G, one on Main."},
     {"cmd": "device.load", "args": {"track": "B", "name": "Auto Malign Probe4"}},
