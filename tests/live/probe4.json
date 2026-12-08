@@ -3,7 +3,7 @@
   "min_script": "4.1b.2",
   "steps": [
     {"prompt": "Live was started fresh for this test (Probe4 keeps numbers per Live session), File > New Live Set is open (empty), sample rate 44.1 kHz, Settings > Audio > buffer size 1024.", "label": "fresh Live, new set, 44.1 kHz, buffer 1024"},
-    {"input": "clip", "type": "file", "text": "A WAV/AIFF with clear hits (a drum loop or the Cannonball lead), drag it here"},
+    {"input": "clip", "type": "file", "text": "A busy, non-repeating WAV/AIFF at least 8 s long (the Cannonball lead, a vocal or a full stem; not a single hit, not a short loop), drag it here"},
 
     {"section": "Build the set"},
     {"cmd": "set.clear", "confirm": "This deletes every track in the OPEN set (it refuses a set with clips). Continue?", "required": true},

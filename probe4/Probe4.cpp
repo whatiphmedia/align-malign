@@ -44,7 +44,8 @@ struct Slot {
     std::atomic<int64_t> lastProcUs{ 0 }, lastBypUs{ 0 };
     std::atomic<int> reportedLatency{ 0 }, latencyParam{ 0 }, minBlock{ 1 << 30 }, maxBlock{ 0 };
     std::atomic<bool> offlineSeen{ false }, playing{ false };
-    std::atomic<int> blocksSinceTick{ 0 };
+    std::atomic<int> blocksSinceTick{ 0 }, offlineSinceTick{ 0 };
+    bool offlineTick = false;                  // analysis thread only: offline blocks since the last tick
     bool freshTick = false;                    // analysis thread only   // catches exports shorter than the 1 s analysis tick
     std::atomic<int64_t> bypassCalls{ 0 }, locates{ 0 };
     std::atomic<double> sampleRate{ 0 };
@@ -216,7 +217,8 @@ private:
             for (int i = 0; i < kSlots; ++i)
             {
                 const bool fresh = slots[i].freshTick = slots[i].blocksSinceTick.exchange(0) > 0;
-                if (slots[i].used && (slots[i].playing || slots[i].offlineSeen) && (fresh || now - slots[i].lastProcUs < 300000)) act.push_back(i);
+                const bool off = slots[i].offlineTick = slots[i].offlineSinceTick.exchange(0) > 0;  // Live calls plugins while stopped too
+                if (slots[i].used && (slots[i].playing || off) && (fresh || now - slots[i].lastProcUs < 300000)) act.push_back(i);
             }
             {
                 std::lock_guard<std::mutex> g(m);
@@ -237,7 +239,7 @@ private:
                     r.seconds += 1.0;
                     for (int i : act) {
                         auto& s = slots[i];
-                        r.offline = r.offline || s.offlineSeen;
+                        r.offline = r.offline || s.offlineTick;
                         r.minBlock = r.minBlock ? std::min(r.minBlock, s.minBlock.load()) : s.minBlock.load();
                         r.maxBlock = std::max(r.maxBlock, s.maxBlock.load());
                         r.sr = s.sampleRate;
@@ -441,6 +443,7 @@ private:
         if (bypassed) ++s.bypassCalls; else s.lastBypUs = 0;
         if (isNonRealtime()) s.offlineSeen = true;
         ++s.blocksSinceTick;
+        if (isNonRealtime()) ++s.offlineSinceTick;
         s.minBlock = std::min(s.minBlock.load(), n); s.maxBlock = std::max(s.maxBlock.load(), n);
 
         int64_t pos = -1; bool playing = false;
