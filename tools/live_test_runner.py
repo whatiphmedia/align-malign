@@ -11,6 +11,7 @@ Run:  python live_test_runner.py [plan.json | plan name] [--var=name=value] [--a
 Plan file (JSON): {"name", "title", "min_script", "steps": [step, ...]}. A step is one of:
   {"cmd": "track.solo", "args": {...}}          a Remote Script command (see live/AutoMalign/__init__.py, _Commands)
       optional: "label", "timeout" (s), "fallback_prompt" (shown if the command fails; you do it by hand),
+                "show": true (put the result in the summary),
                 "required": true (stop the run on failure), "confirm" (a yes/no question asked first)
   {"wait": 2}                                    seconds
   {"prompt": "text"}                             a manual step: do it in Live, press Enter (s = skip)
@@ -212,6 +213,8 @@ class Run(object):
             res = self.live.call(cmd, args, timeout)
             short = json.dumps(res, separators=(",", ":"))
             self.note("%s -> ok %s (%d ms)" % (desc, short[:160] if short != "{}" else "", (time.time() - t) * 1000))
+            if s.get("show"):  # the whole result in the summary (a "text" field as is)
+                self.collected.append((s.get("label") or cmd, res.get("text") if isinstance(res, dict) and "text" in res else json.dumps(res, indent=1)))
             return res
         except Exception as e:
             fb = s.get("fallback_prompt")

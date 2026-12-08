@@ -36,7 +36,7 @@ jobs:
         run: cmake -B build -S . -A x64 -DALIGNMALIGN_BUILD_TESTS=ON
 
       - name: Build
-        run: cmake --build build --config Release --parallel --target am_engine_test am_convolver_test am_latency_test am_groups_test am_solver_test am_phantom_test am_studio_test am_twotrack_test am_graph_test am_ara_test amsession twotrack graphcheck AlignMalign_VST3 AlignMalign_Standalone AutoMalignStudio
+        run: cmake --build build --config Release --parallel --target am_engine_test am_convolver_test am_latency_test am_groups_test am_solver_test am_phantom_test am_studio_test am_twotrack_test am_graph_test am_liveset_test am_ara_test amsession twotrack graphcheck AlignMalign_VST3 AlignMalign_Standalone AutoMalignStudio
 
       - name: Build the ARA probe (phase 1; allowed to fail without blocking the release)
         id: araprobe
@@ -63,11 +63,15 @@ jobs:
           build\Release\am_studio_test.exe
           build\Release\am_twotrack_test.exe
           build\Release\am_graph_test.exe
+          build\Release\am_liveset_test.exe
           build\Release\am_ara_test.exe
 
       - name: Live test plans vs a fake Live (4.1b)
         shell: pwsh
-        run: python tests/live/mock_live.py probe4
+        run: |
+          python tests/live/mock_live.py probe4; if ($LASTEXITCODE) { exit 1 }
+          python tests/live/mock_live.py 4.2; if ($LASTEXITCODE) { exit 1 }
+          python tests/live/test_rs_graph.py; if ($LASTEXITCODE) { exit 1 }
 
       - name: Package
         shell: pwsh
