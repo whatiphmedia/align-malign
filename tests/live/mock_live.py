@@ -105,7 +105,7 @@ class App(object):
     def __init__(self, song):
         self.song = song
         self.browser = type("B", (), {})()
-        self.browser.plugins = Item("Plug-Ins", [Item("VST3", [Item("KracKill$", [Item("Auto Malign"), Item("Auto Malign Probe4")])])])
+        self.browser.plugins = Item("Plug-Ins", [Item("VST3", [Item("KracKill$", [Item("Auto Malign"), Item("Auto Malign ARA"), Item("Auto Malign Probe4")])])])
         self.browser.load_item = self.load
 
     def load(self, item):
@@ -124,7 +124,7 @@ def main():
     song = Song()
     app = App(song)
 
-    class Fake(rs._Commands):
+    class Fake(rs._Graph, rs._Commands):
         _kind, _latency, _link_id = staticmethod(rs.AutoMalign._kind), staticmethod(rs.AutoMalign._latency), staticmethod(rs.AutoMalign._link_id)
 
         def song(self):

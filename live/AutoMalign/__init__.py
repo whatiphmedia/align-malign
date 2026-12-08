@@ -1,4 +1,5 @@
 # Auto Malign control surface for Ableton Live (Live 11 / 12 / 13).
+# 4.2: also sends the whole set (routing, solo, L_up of every Auto Malign instance) to Auto Malign ARA (UDP 47866, see _Graph).
 # 4.1b: also a local test-automation command port (UDP 47865, see _Commands); harmless when nothing sends to it.
 #
 # Tells every Auto Malign plugin how much latency sits in front of it on its track (synths, effects, racks), so
@@ -20,8 +21,9 @@ try:
 except ImportError:  # very old Live
     ControlSurface = object
 
-SCRIPT_VERSION = "4.1b.2"
+SCRIPT_VERSION = "4.2.0"
 PORT = 47863
+SET_PORT = 47866  # milestone 4.2: the set (routing, solo, L_up per instance) -> Auto Malign ARA
 CMD_PORT = 47865  # milestone 4.1b: test-automation command port (tools/live_test_runner.py)
 PROBE_PORT = 47864  # milestone 4.0 probe (Auto Malign Probe4): solo via listeners + output routing
 LINK_PARAM = "Link ID"
@@ -439,7 +441,165 @@ class _Commands(object):
 
 
 
-class AutoMalign(_Commands, ControlSurface):
+# ---------------------------------------------------------------- milestone 4.2: the set graph -> Auto Malign ARA
+# Nodes: every track ("t<i>"), return ("r<i>") and Main ("main"). parent = where its output goes (group, another track,
+# Main; None = external / sends only). Returns are fed through the sends; Live keeps a send to every return on every
+# track, so a return's children are all tracks (RETURN_CHILDREN = "all"; "sending" = only sends above zero).
+# L_up of an instance = in(node) + the devices in front of it on its node, in(node) = max over children of
+# out(child), out = in + the node's whole chain. (P2: Live's song position is not corrected for upstream latency.)
+RETURN_CHILDREN = "all"
+
+
+class _Graph(object):
+    def _graph(self):
+        song = self.song()
+        nodes = []
+        for i, t in enumerate(song.tracks):
+            nodes.append({"id": "t%d" % i, "t": t, "k": self._kind(t), "idx": i})
+        for i, t in enumerate(song.return_tracks):
+            nodes.append({"id": "r%d" % i, "t": t, "k": "return", "idx": i})
+        nodes.append({"id": "main", "t": song.master_track, "k": "main", "idx": 0})
+        by_name = {}
+        for n in nodes:
+            try:
+                n["n"] = n["t"].name
+            except Exception:
+                n["n"] = "?"
+            by_name.setdefault(n["n"], []).append(n["id"])
+        for n in nodes:
+            t = n["t"]
+            n["out"], n["p"] = "", None
+            try:
+                n["out"] = t.output_routing_type.display_name
+            except Exception:
+                pass
+            if n["k"] == "main":
+                continue
+            grp = None
+            try:
+                if t.is_grouped:
+                    grp = t.group_track
+            except Exception:
+                pass
+            if grp is not None:
+                for m in nodes:
+                    if m["k"] == "group" and m["t"] == grp:
+                        n["p"] = m["id"]
+            if n["p"] is None:
+                o = n["out"]
+                if o in ("Main", "Master"):
+                    n["p"] = "main"
+                elif len(by_name.get(o, [])) == 1 and by_name[o][0] not in (n["id"], "main"):
+                    n["p"] = by_name[o][0]
+            try:
+                n["solo"] = bool(t.solo)
+            except Exception:
+                n["solo"] = False
+            try:
+                n["sends"] = [round(float(x.value), 3) for x in t.mixer_device.sends]
+            except Exception:
+                n["sends"] = []
+        for n in nodes:  # Ableton's Delay Compensation FAQ: not compensated = a return routed back into a track, or with its own sends on
+            if n["k"] == "return":
+                n["nc"] = int((n["p"] not in (None, "main")) or any(x > 0 for x in n.get("sends", [])))
+        idx = dict((n["id"], n) for n in nodes)
+        any_solo = any(n.get("solo") for n in nodes)
+        for n in nodes:  # effective solo: soloed itself or under a soloed group (any depth)
+            es, cur, hops = False, n, 0
+            while cur is not None and hops < 64:
+                es = es or bool(cur.get("solo"))
+                cur, hops = idx.get(cur.get("p")) if cur.get("p") != "main" else None, hops + 1
+            n["es"] = es
+        for n in nodes:  # children
+            kids = [m["id"] for m in nodes if m.get("p") == n["id"]]
+            if n["k"] == "return":
+                r = n["idx"]
+                for m in nodes:
+                    if m["k"] in ("return", "main"):
+                        continue
+                    lvl = m["sends"][r] if r < len(m.get("sends", [])) else 0.0
+                    if RETURN_CHILDREN == "all" or lvl > 0:
+                        kids.append(m["id"])
+            n["kids"] = kids
+        memo = {}
+
+        def lat_in(nid, depth=0):
+            if nid in memo:
+                return memo[nid]
+            memo[nid] = 0  # cycle guard
+            if depth > 64:
+                return 0
+            v = 0
+            for k in idx[nid]["kids"]:
+                v = max(v, lat_in(k, depth + 1) + idx[k]["chain"])
+            memo[nid] = v
+            return v
+
+        for n in nodes:
+            inst = []
+            n["chain"] = self._chain(n["t"].devices, 0, inst)
+            n["inst"] = inst
+        for n in nodes:
+            n["in"] = lat_in(n["id"])
+            for i in n["inst"]:
+                i["lup"] = n["in"] + i.pop("pre")
+        out = []
+        for n in nodes:
+            e = dict((k, n[k]) for k in ("id", "idx", "n", "k", "out", "p", "kids", "chain", "in", "inst", "nc") if k in n)
+            if n["k"] != "main":
+                e["solo"], e["es"] = int(n["solo"]), int(n["es"])
+            out.append(e)
+        return {"am": 2, "v": SCRIPT_VERSION, "anySolo": int(any_solo), "returns": RETURN_CHILDREN, "nodes": out}
+
+    def _chain(self, devices, base, inst):
+        # total latency of a device list; records each Auto Malign instance with the latency in front of it
+        acc = base
+        for pos, d in enumerate(devices):
+            link = self._link_id(d)
+            if link:
+                inst.append({"id": link, "pre": int(acc), "name": getattr(d, "name", "?")})
+            if getattr(d, "can_have_chains", False):
+                for ch in getattr(d, "chains", []):
+                    self._chain(ch.devices, acc, inst)
+            acc += self._latency(d)
+        return int(acc)
+
+    @staticmethod
+    def graph_text(g):
+        # the tree, Main at the top (debug + test summaries)
+        idx = dict((n["id"], n) for n in g["nodes"])
+        lines = ["anySolo=%d  returns fed by: %s" % (g["anySolo"], g["returns"])]
+
+        def row(nid, depth, seen):
+            n = idx[nid]
+            s = "%s%s [%s] %s" % ("  " * depth, n["n"], n["k"], n["id"])
+            if n["k"] != "main":
+                s += " solo=%d eff=%d" % (n.get("solo", 0), n.get("es", 0))
+            s += " in=%d chain=%d" % (n["in"], n["chain"])
+            if n.get("nc"):
+                s += " NOT COMPENSATED by Live"
+            for i in n["inst"]:
+                s += "  AM#%d L_up=%d" % (i["id"], i["lup"])
+            lines.append(s)
+            if n["k"] == "return":
+                lines.append("%s  (fed by the sends of %d tracks)" % ("  " * depth, len(n["kids"])))
+                return
+            if nid in seen:
+                return
+            for k in n["kids"]:
+                row(k, depth + 1, seen | set([nid]))
+        row("main", 0, set())
+        for n in g["nodes"]:
+            if n["p"] is None and n["k"] not in ("main",) and n["k"] != "return":
+                lines.append("(not on Main) %s [%s] out=%s" % (n["n"], n["k"], n["out"]))
+        return "\n".join(lines)
+
+    def _c_graph_state(self, a):
+        g = self._graph()
+        return {"text": self.graph_text(g), "graph": g} if a.get("full") else {"text": self.graph_text(g)}
+
+
+class AutoMalign(_Graph, _Commands, ControlSurface):
     def __init__(self, c_instance):
         ControlSurface.__init__(self, c_instance)
         self._cmd_init()
@@ -448,6 +608,8 @@ class AutoMalign(_Commands, ControlSurface):
         self._last = None
         self._solo_cbs = {}
         self._probe_last = None
+        self._solo_dirty = False
+        self._set_last = None
         self._probe_send({"type": "hello", "info": "Remote Script, solo via add_solo_listener, output_routing_type"})
         self.show_message("Auto Malign: linked")
 
@@ -475,8 +637,13 @@ class AutoMalign(_Commands, ControlSurface):
             self._cmd_tick()
         except Exception as e:
             self.log_message("Auto Malign cmd: %s" % e)
+        if self._solo_dirty:  # a solo listener fired on the last tick: the flags are settled now, send at once
+            self._solo_dirty = False
+            self._set_send(True)
+            self._probe_send({"type": "solo", "how": "listener", "text": self._solo_text()})
         if self._tick % 5:
             return
+        self._set_send(self._tick % 10 == 0)
         try:
             self._probe_tick()
         except Exception as e:
@@ -527,7 +694,24 @@ class AutoMalign(_Commands, ControlSurface):
         return "anySolo=%d" % anyc + (" | " + " | ".join(parts) if parts else "")
 
     def _on_solo(self):
-        self._probe_send({"type": "solo", "how": "listener", "text": self._solo_text()})
+        self._solo_dirty = True  # P1: muted_via_solo is still stale inside the listener; read on the next tick
+
+    def _set_send(self, force):
+        try:
+            payload = json.dumps(self._graph(), separators=(",", ":"))
+        except Exception as e:
+            self.log_message("Auto Malign set: %s" % e)
+            return
+        if payload == self._set_last and not force:
+            return
+        self._set_last = payload
+        if len(payload) > 65000:  # never in practice (~150 bytes a track); keep it a single datagram
+            self.log_message("Auto Malign set: %d bytes, too big to send" % len(payload))
+            return
+        try:
+            self._sock.sendto(payload.encode("utf-8"), ("127.0.0.1", SET_PORT))
+        except Exception:
+            pass
 
     def _probe_tick(self):
         for label, t in self._all_tracks():

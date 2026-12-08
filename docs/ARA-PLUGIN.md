@@ -42,6 +42,8 @@ An untagged track has no role (other).
 - **Doubles** and **Pocket** toggles.
 - The settings are saved in the Live set.
 - The second status line shows what is processed, where the effects play, the tempo source (Live or detected) and the render time.
+- **Process on solo** (0.2.0, default OFF): with it OFF, a track you solo in Live plays its clips dry, and the session FX on Main are left out while any track is soloed (10 ms fade). Tick it to keep processing while soloing. Needs the AutoMalign Control Surface (Remote Script 4.2.0); without it the window says "Live link not connected" and processing stays on. Not saved in the set yet (4.3).
+- **Live routing** (top of the window): the tracks, groups, returns and Main as the Remote Script reports them, each Auto Malign's L_up (latency in front of it), and which ARA clip track maps to which Live track ("DRY (solo)" or "processed"). Also written to `Documents/Auto Malign/ARA/live-graph.txt`.
 
 ## Test in Live 13 (Arrangement View)
 Use a lead vocal plus at least one double (same words and notes) on separate tracks, and a beat track.

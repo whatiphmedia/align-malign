@@ -19,6 +19,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "am/ara/resample.h"
 #include "am/ara/session_map.h"
+#include "am/ara/live_set.h"
 #include <future>
 #include "am/studio/studio.h"
 #include <atomic>
@@ -33,7 +34,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.1.9";
+static const char* kVersion = "0.2.0";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -177,12 +178,86 @@ struct Registry   // every document controller in this process, so a plain (trac
 static Registry& registry() { static Registry r; return r; }
 
 //==============================================================================
+// Milestone 4.2: the set as the AutoMalign Remote Script reports it (UDP 127.0.0.1:47866, JSON "am": 2): routing,
+// solo, L_up of every instance. One listener per process, alive while any instance exists. Audio threads read the
+// latest set through tryGet (never waits); no packet for 3 s = "Live link not connected" (solo detection off).
+static std::atomic<bool> gProcessOnSolo { false };   // Process on solo (default OFF); 4.3 moves it into the archive
+
+class LiveSetLink : private Thread
+{
+public:
+    using Ptr = std::shared_ptr<const sm::LiveSet>;
+    static LiveSetLink& get() { static LiveSetLink l; return l; }
+    void retain() { const std::lock_guard<std::mutex> g (m); if (refs++ == 0) startThread(); }
+    void release()
+    {
+        bool stop = false;
+        { const std::lock_guard<std::mutex> g (m); stop = (--refs == 0); }
+        if (stop) { signalThreadShouldExit(); stopThread (1500); }
+    }
+    bool alive() const { return Time::getMillisecondCounterHiRes() - last.load() < 3000.0; }
+    std::atomic<int> version { 0 };
+    bool tryGet (Ptr& out) { const SpinLock::ScopedTryLockType g (lock); if (! g.isLocked()) return false; out = cur; return true; }
+    Ptr copy() { const SpinLock::ScopedLockType g (lock); return cur; }
+
+private:
+    LiveSetLink() : Thread ("Auto Malign Live set") {}
+    void run() override
+    {
+        std::vector<char> buf (65536);
+        while (! threadShouldExit())
+        {
+            DatagramSocket sock (false);
+            if (! sock.bindToPort (47866, "127.0.0.1")) { wait (2000); continue; }   // port busy: try again later
+            while (! threadShouldExit())
+            {
+                if (sock.waitUntilReady (true, 200) != 1) continue;
+                const int n = sock.read (buf.data(), (int) buf.size() - 1, false);
+                if (n > 0) parse (String::fromUTF8 (buf.data(), n));
+            }
+        }
+    }
+    void parse (const String& text)
+    {
+        const auto v = JSON::parse (text);
+        if (! v.isObject() || (int) v["am"] != 2) return;
+        auto set = std::make_shared<sm::LiveSet>();
+        set->anySolo = (int) v["anySolo"]; set->version = v["v"].toString().toStdString(); set->returns = v["returns"].toString().toStdString();
+        if (auto* arr = v["nodes"].getArray())
+            for (auto& e : *arr)
+            {
+                sm::LiveNode nd;
+                nd.id = e["id"].toString().toStdString(); nd.name = e["n"].toString().toStdString(); nd.kind = e["k"].toString().toStdString();
+                nd.out = e["out"].toString().toStdString(); nd.parent = e["p"].isString() ? e["p"].toString().toStdString() : std::string();
+                nd.idx = (int) e["idx"]; nd.solo = (int) e["solo"]; nd.es = (int) e["es"]; nd.chain = (int) e["chain"]; nd.in = (int) e["in"]; nd.nc = (int) e["nc"];
+                if (auto* k = e["kids"].getArray()) for (auto& x : *k) nd.kids.push_back (x.toString().toStdString());
+                if (auto* k = e["inst"].getArray()) for (auto& x : *k) nd.inst.push_back ({ (int) x["id"], (int) x["lup"], x["name"].toString().toStdString() });
+                set->nodes.push_back (std::move (nd));
+            }
+        last = Time::getMillisecondCounterHiRes();
+        const bool soloChanged = cur == nullptr || cur->anySolo != set->anySolo || soloSig (*cur) != soloSig (*set);
+        Ptr old;
+        { const SpinLock::ScopedLockType g (lock); old = std::move (cur); cur = std::move (set); }
+        ++version;
+        if (soloChanged) { auto c = copy(); AM_LOG (Info) << "Live solo: anySolo=" << c->anySolo << (c->anySolo ? " (soloed: " + String (soloSig (*c)) + ")" : String()); }
+    }
+    static std::string soloSig (const sm::LiveSet& s) { std::string r; for (auto& n : s.nodes) if (n.es) r += (r.empty() ? "" : ", ") + n.name; return r; }
+
+    std::mutex m;
+    int refs = 0;
+    SpinLock lock;
+    Ptr cur;
+    std::atomic<double> last { -1.0e9 };
+};
+
+//==============================================================================
 // Plays each region's processed stem from the RenderSet when it was rendered where the region is now; otherwise the dry
 // timeline from the store (resampled), or the host reader while the store has nothing yet. 10 ms crossfades between them.
 class AmRenderer final : public ARAPlaybackRenderer
 {
 public:
-    AmRenderer (ARA::PlugIn::DocumentController* dc, SourceStore& s, ReadWriteLock& l, RenderSlot& rs) : ARAPlaybackRenderer (dc), store (s), lockRef (l), slot (rs) {}
+    AmRenderer (ARA::PlugIn::DocumentController* dc, SourceStore& s, ReadWriteLock& l, RenderSlot& rs) : ARAPlaybackRenderer (dc), store (s), lockRef (l), slot (rs) { LiveSetLink::get().retain(); }
+    ~AmRenderer() override { LiveSetLink::get().release(); }
 
     void prepareToPlay (double sr, int maxBlock, int numCh, AudioProcessor::ProcessingPrecision, AlwaysNonRealtime anr) override
     {
@@ -214,7 +289,7 @@ public:
             // plan instead of going silent: it holds no ARA objects, only our own buffers (still referenced by data/set).
             const ScopedTryReadLock lk (lockRef);
             modelReadable = lk.isLocked();
-            if (modelReadable) { refresh(); refreshSet(); buildPlan(); }
+            if (modelReadable) { refresh(); refreshSet(); refreshLive(); buildPlan(); }
         }
         if (! pos.getIsPlaying()) return true;
         const int n = buffer.getNumSamples();
@@ -291,6 +366,13 @@ private:
         RenderPtr p; if (! slot.tryGet (p)) return;
         set.swap (p); seenSet = v;   // p (the old set) is normally still held by the slot as `prev`
     }
+    void refreshLive()
+    {
+        auto& link = LiveSetLink::get();
+        const int v = link.version.load();
+        if (v != seenLive) { LiveSetLink::Ptr p; if (link.tryGet (p)) { live.swap (p); seenLive = v; } }
+        liveAlive = link.alive();
+    }
     // What each region plays, rebuilt from the model whenever it can be read (see processBlock).
     struct Seg { double p0 = 0, p1 = 0, s0 = 0, ratio = 1; const st::Stereo* dry = nullptr; const st::Stereo* proc = nullptr; float* w = nullptr; AudioFormatReader* reader = nullptr; };
     void buildPlan()
@@ -310,6 +392,11 @@ private:
                     && sm::renderedHere (t->second.regions, src->getPersistentID(), r->getStartInAudioModificationTime(), r->getDurationInAudioModificationTime(),
                                          r->getStartInPlaybackTime(), r->getDurationInPlaybackTime()))
                     s.proc = t->second.stem.get();
+            // 4.2 solo rule: Process on solo OFF + this track soloed in Live -> dry (the weight fades over 10 ms)
+            if (s.proc != nullptr && liveAlive && live != nullptr && live->anySolo)
+                if (auto* q = r->getRegionSequence<ARARegionSequence>(); q != nullptr
+                    && live->soloDry (q->getName() != nullptr ? std::string_view (q->getName()) : std::string_view(), (int) q->getOrderIndex(), gProcessOnSolo.load()))
+                    s.proc = nullptr;
             if (auto it = data.find (src); it != data.end()) s.dry = it->second.get();
             if (auto rd = readers.find (src); rd != readers.end() && src->getChannelCount() == numChannels) s.reader = rd->second.get();
             s.w = &weightFor (r, s.proc != nullptr ? 1.f : 0.f);
@@ -331,6 +418,9 @@ private:
     RenderSlot& slot;
     RenderPtr set;
     int seenSet = -1;
+    LiveSetLink::Ptr live;
+    int seenLive = -1;
+    bool liveAlive = false;
     std::vector<std::pair<ARAPlaybackRegion*, float>> weights;
     std::vector<Seg> plan;
     bool modelReadable = false;
@@ -346,6 +436,41 @@ private:
 };
 
 //==============================================================================
+// 4.2 debug view of the graph: Live link status, the routing tree with L_up, and which ARA track maps to which Live
+// track (and whether it plays dry for solo). Message thread. doc may be null (no clips yet), thisLink 0 = not a device.
+static String liveReport (ARADocument* doc, int thisLink)
+{
+    auto& link = LiveSetLink::get();
+    const auto set = link.copy();
+    const bool on = link.alive() && set != nullptr, pos = gProcessOnSolo.load();
+    String r;
+    r << "Live link: " << (on ? "connected (Remote Script " + String (set->version) + ")" : String ("not connected: solo detection off (processing stays on)"))
+      << "  |  Process on solo: " << (pos ? "ON" : "OFF");
+    if (! on) return r + "\n";
+    r << "  |  anySolo: " << set->anySolo << "  |  Main FX: " << (set->mainFxOff (pos) ? "left out (solo)" : "in") << "\n";
+    if (thisLink > 0)
+    {
+        const sm::LiveNode* where = nullptr;
+        if (auto* i = set->inst (thisLink, &where)) r << "This device: AM#" << thisLink << " on '" << String (where->name) << "' (" << String (where->id) << "), L_up " << i->lup << " samples\n";
+        else r << "This device: AM#" << thisLink << " not in the Remote Script's report yet\n";
+    }
+    r << "-- Live routing (L_up = latency in front of each Auto Malign; returns fed by: " << String (set->returns) << ") --\n" << String (set->tree());
+    if (doc != nullptr)
+    {
+        r << "-- ARA tracks -> Live tracks --\n";
+        for (auto* q : doc->getRegionSequences<ARARegionSequence>())
+        {
+            const std::string raw = q->getName() != nullptr ? q->getName() : "";
+            const int order = (int) q->getOrderIndex();
+            const auto* t = set->sequenceTrack (raw, order);
+            r << "'" << raw << "' (order " << order << ") -> " << (t != nullptr ? String (t->name) + " (" + String (t->id) + ")" : String ("not mapped"))
+              << ": " << (set->soloDry (raw, order, pos) ? "DRY (solo)" : "processed") << "\n";
+        }
+    }
+    return r;
+}
+
+//==============================================================================
 class AmDocumentController final : public ARADocumentControllerSpecialisation, private Timer
 {
 public:
@@ -353,6 +478,7 @@ public:
         : ARADocumentControllerSpecialisation (entry, instance)
     {
         initLog();
+        LiveSetLink::get().retain();
         registry().add (this);
         debounce.fn = [this] { queueSync (false); };
         AM_LOG (Info) << "ARA document controller created";
@@ -363,6 +489,7 @@ public:
     {
         if (registry().first() == this) fxSlot().publish (nullptr);
         registry().remove (this);
+        LiveSetLink::get().release();
         aliveFlag.reset();
         stopTimer(); debounce.stopTimer();
         readPool.removeAllJobs (true, 10000);
@@ -390,6 +517,7 @@ protected:
     void didEndEditing (ARADocument* doc) override
     {
         processLock.exitWrite();
+        lastDoc = doc;
         if (readMusicalContext (doc)) queueEdit ({});   // tempo/key changed: the effects follow
         auto L = buildLayout (doc);
         if (L == lastLayout) return;
@@ -574,7 +702,21 @@ private:
                 if (store.has ((*it)->getPersistentID())) { (*it)->notifyAnalysisProgressCompleted(); it = progressOpen.erase (it); }
                 else ++it;
             }
+        // 4.2: the graph debug view; Documents/Auto Malign/ARA/live-graph.txt on every change (the test runner collects it)
+        if (registry().first() == this)
+        {
+            const auto rep = liveReport (lastDoc, 0);
+            if (rep != liveText)
+            {
+                { std::lock_guard<std::mutex> g (statusLock); liveText = rep; }
+                logDir().getChildFile ("live-graph.txt").replaceWithText ("Auto Malign ARA " + String (kVersion) + "  " + Time::getCurrentTime().toString (true, true, true, true) + "\n" + rep);
+            }
+        }
     }
+public:
+    String liveTextCopy() { std::lock_guard<std::mutex> g (statusLock); return liveText; }
+    ARADocument* reportDoc() const { return lastDoc; }   // message thread
+private:
 
     // ------------------------------------------------------------ the session (worker thread only)
     void queueSync (bool force)
@@ -762,6 +904,8 @@ private:
 
     // members (the worker is declared last: destroyed first)
     std::shared_ptr<bool> aliveFlag = std::make_shared<bool> (true);
+    ARADocument* lastDoc = nullptr;   // message thread
+    String liveText;
     ReadWriteLock processLock;
     SourceStore store;
     std::set<ARAAudioSource*> knownSources, progressOpen;
@@ -788,8 +932,16 @@ private:
 class AmProcessor final : public AudioProcessor, public AudioProcessorARAExtension
 {
 public:
-    AmProcessor() : AudioProcessor (BusesProperties().withInput ("Input", AudioChannelSet::stereo(), true).withOutput ("Output", AudioChannelSet::stereo(), true)) { initLog(); }
-    ~AmProcessor() override { setFx (false); }
+    AmProcessor() : AudioProcessor (BusesProperties().withInput ("Input", AudioChannelSet::stereo(), true).withOutput ("Output", AudioChannelSet::stereo(), true))
+    {
+        initLog();
+        // 4.2: the Remote Script finds this device by its Link ID (as the VST3's) and reports the latency in front of it
+        addParameter (linkParam = new AudioParameterFloat (ParameterID { "linkid", 1 }, "Link ID", NormalisableRange<float> (0.f, 1.f), 0.f));
+        linkId = Random::getSystemRandom().nextInt (Range<int> (1, 99999));
+        LiveSetLink::get().retain();
+    }
+    ~AmProcessor() override { setFx (false); LiveSetLink::get().release(); }
+    int getLinkId() const { return linkId; }
 
     bool isAra() const { return isPlaybackRenderer() || isEditorRenderer() || isEditorView(); }
 
@@ -819,6 +971,8 @@ public:
         ScopedNoDenormals nd;
         if (isPlaybackRenderer()) { processBlockForARA (buffer, isRealtime(), getPlayHead()); return; }
         // a plain instance (the track device, or the Main track): the input passes through, plus the session FX if enabled
+        // publish the Link ID (a duplicated track copies the old value, so it is re-asserted)
+        if (const float want = (float) linkId / 100000.f; std::abs (linkParam->get() - want) > 1.0e-7f) linkParam->setValueNotifyingHost (want);
         if (fxOn.load()) playFx (buffer);
     }
     using AudioProcessor::processBlock;
@@ -849,16 +1003,23 @@ private:
     {
         if (isNonRealtime()) waitForSessionOffline();
         if (const int v = fxSlot().version.load(); v != fxSeen) { RenderPtr p; if (fxSlot().tryGet (p)) { fxSet.swap (p); fxSeen = v; } }
-        if (fxSet == nullptr || gBypass.load() || fxSet->extras == nullptr || std::abs (fxSet->rate - getSampleRate()) > 0.5) return;
+        // 4.2 solo rule: the session FX are left out while Live has a solo and Process on solo is OFF (10 ms fade)
+        auto& link = LiveSetLink::get();
+        if (const int v = link.version.load(); v != liveSeen) { LiveSetLink::Ptr p; if (link.tryGet (p)) { live.swap (p); liveSeen = v; } }
+        const float target = (link.alive() && live != nullptr && live->mainFxOff (gProcessOnSolo.load())) ? 0.f : 1.f;
+        if (fxSet == nullptr || gBypass.load() || fxSet->extras == nullptr || std::abs (fxSet->rate - getSampleRate()) > 0.5) { fxGain = target; return; }
         auto* ph = getPlayHead(); if (ph == nullptr) return;
-        const auto pos = ph->getPosition(); if (! pos || ! pos->getIsPlaying()) return;
+        const auto pos = ph->getPosition(); if (! pos || ! pos->getIsPlaying()) { fxGain = target; return; }
         const int64 t0 = pos->getTimeInSamples().orFallback (-1); if (t0 < 0) return;
         const auto& x = *fxSet->extras; const int n = buffer.getNumSamples(), ch = buffer.getNumChannels();
+        const float step = (float) (1.0 / (0.010 * getSampleRate()));
         for (int i = 0; i < n; ++i)
         {
+            if (fxGain != target) fxGain = target > fxGain ? jmin (target, fxGain + step) : jmax (target, fxGain - step);
+            if (fxGain <= 0.f) continue;
             const size_t k = (size_t) (t0 + i); if (k >= x.size()) break;
-            if (ch == 1) buffer.addSample (0, i, 0.5f * (x.L[k] + x.R[k]));
-            else { buffer.addSample (0, i, x.L[k]); buffer.addSample (1, i, x.R[k]); }
+            if (ch == 1) buffer.addSample (0, i, fxGain * 0.5f * (x.L[k] + x.R[k]));
+            else { buffer.addSample (0, i, fxGain * x.L[k]); buffer.addSample (1, i, fxGain * x.R[k]); }
         }
     }
     std::atomic<bool> fxOn { false };
@@ -866,6 +1027,11 @@ private:
     String trackName;
     RenderPtr fxSet;
     int fxSeen = -1;
+    AudioParameterFloat* linkParam = nullptr;
+    int linkId = 0;
+    LiveSetLink::Ptr live;
+    int liveSeen = -1;
+    float fxGain = 1.f;
 };
 
 //==============================================================================
@@ -891,6 +1057,9 @@ public:
         bindToggle (bypass, "bypass"); bindToggle (doubles, "doublesOn"); bindToggle (pocket, "pocketOn"); bindToggle (delta, "delta");
         fxHere.onClick = [this] { proc.setSessionFx (fxHere.getToggleState()); };
         if (! proc.isAra()) addAndMakeVisible (fxHere);
+        soloProc.onClick = [this] { gProcessOnSolo = soloProc.getToggleState(); AM_LOG (Info) << "Process on solo " << (gProcessOnSolo ? "ON" : "OFF"); };
+        soloProc.setTooltip ("OFF (default): a track soloed in Live plays dry and the session FX are left out. ON: processing stays.");
+        addAndMakeVisible (soloProc);
         relearn.onClick   = [] { if (auto* d = registry().first()) d->relearnAll(); };
         openCache.onClick = [] { cacheDir().revealToUser(); };
         openLog.onClick   = [] { logDir().getChildFile ("ara-log.txt").startAsProcess(); };
@@ -911,7 +1080,8 @@ public:
         auto row = r.removeFromTop (28);
         presetBox.setBounds (row.removeFromLeft (260)); row.removeFromLeft (10);
         for (auto* b : { &bypass, &doubles, &pocket, &delta }) { b->setBounds (row.removeFromLeft (b == &delta ? 170 : 110)); row.removeFromLeft (4); }
-        fxHere.setBounds (row.removeFromLeft (300));
+        fxHere.setBounds (row.removeFromLeft (300)); row.removeFromLeft (4);
+        soloProc.setBounds (row.removeFromLeft (150));
         r.removeFromTop (6);
         table.setBounds (r.removeFromTop (r.getHeight() * 2 / 5));
         r.removeFromTop (6);
@@ -924,7 +1094,7 @@ private:
         auto* d = registry().first();
         const String where = proc.isAra() ? "This window: a clip (ARA). It feeds the session.\n"
                                           : "This window: a track device (pass-through; it does not learn or process clips). Clips join the session through Clip View > ARA.\n";
-        const String s = where + (d != nullptr ? d->statusText()
+        const String s = where + liveReport (d != nullptr ? d->reportDoc() : nullptr, proc.isAra() ? 0 : proc.getLinkId()) + "\n" + (d != nullptr ? d->statusText()
                                                : String ("No clips yet. In Live 13 (Arrangement): select an audio clip, open Clip View, and choose Auto Malign ARA in its ARA slot. Do this for every clip that should be in the session."));
         if (s != shownStatus) { shownStatus = s; table.setText (s, false); }
         if (d != nullptr)
@@ -936,6 +1106,7 @@ private:
             delta.setToggleState (gDelta.load(), dontSendNotification);
         }
         fxHere.setToggleState (proc.sessionFx(), dontSendNotification);
+        soloProc.setToggleState (gProcessOnSolo.load(), dontSendNotification);
         fxHere.setButtonText ("Play session FX here (Main track)" + String (gFxPlayers.load() > 1 ? "  [" + String (gFxPlayers.load()) + " devices on!]" : String()));
         std::vector<std::string> lines;
         serial = st::Log::get().since (serial, lines);
@@ -952,7 +1123,8 @@ private:
     TextEditor table, logView;
     TextButton relearn { "Re-learn all" }, openCache { "Open cache folder" }, openLog { "Open log file" }, copyLog { "Copy log" };
     ComboBox presetBox;
-    ToggleButton bypass { "Bypass (A/B)" }, doubles { "Doubles" }, pocket { "Pocket" }, delta { "Listen: changes only" }, fxHere { "Play session FX here (Main track)" };
+    ToggleButton bypass { "Bypass (A/B)" }, doubles { "Doubles" }, pocket { "Pocket" }, delta { "Listen: changes only" }, fxHere { "Play session FX here (Main track)" },
+                 soloProc { "Process on solo" };
     String shownStatus;
     long serial = 0;
 };
