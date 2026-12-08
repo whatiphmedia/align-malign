@@ -98,6 +98,11 @@ public:
     }
     // Roles are never detected or guessed: only what the user sets (a tag now, the groups later). No tag = Other.
     static int roleFromName(const std::string& n) { const int t = roleTag(n); return t >= 0 ? t : TrackState::Other; }
+    // 4.3: false = the host (groups UI) sets the roles and the doubles' leads; the name tags are not re-applied and a
+    // double's lead is only filled in (note matching, same L1 group) where the user left it on auto (ref -1).
+    bool rolesFromTags = true;
+    // After a role / lead / group edit: fill the auto leads again and re-derive the vocal analysis.
+    void applyRoles() { autoRoles(); learnSession(); cache_.clear(); }
 
     // ------------------------------------------------------------ learning
     void learnAll() {
@@ -172,7 +177,7 @@ public:
         auto gains = [&](size_t i, float& gl, float& gr) { const auto& t = s.tracks[i]; const double g = dbToGain(t.gainDb); gl = (float)(g * std::min(1.0, 1.0 - t.pan)); gr = (float)(g * std::min(1.0, 1.0 + t.pan)); };
         // in host mode only these tracks get a stem: the rest are the dry audio (with gain/pan, added on the fly)
         auto processed = [&](size_t i) { const auto& t = s.tracks[i];
-            return (s.doublesOn && t.role == TrackState::Double && t.ref >= 0 && t.ref < (int)audio.size()) || (s.pocketOn && t.role == TrackState::Beat); };
+            return t.correct && ((s.doublesOn && t.role == TrackState::Double && t.ref >= 0 && t.ref < (int)audio.size()) || (s.pocketOn && t.role == TrackState::Beat)); };
         auto addTrack = [&](Stereo& dst, size_t i, float g = 1.f) {
             if (R.stems[i].size()) { dst.add(R.stems[i], g); return; }
             float gl, gr; gains(i, gl, gr); const auto& x = audio[i]; for (size_t k = 0; k < n; ++k) { dst.L[k] += x.L[k] * gl * g; dst.R[k] += x.R[k] * gr * g; } };
@@ -200,7 +205,7 @@ public:
                 }
                 R.stems[i] = std::move(y);
             }
-        if (s.doublesOn && s.levelMode >= 0) levelStage(s, R, audible, gains);
+        if (s.doublesOn && (s.explicitGroups || s.levelMode >= 0)) levelStage(s, R, audible, gains);
         // sums
         Stereo vocals(n), beat(n), revIn(n), dlyIn(n);
         for (size_t i = 0; i < audio.size(); ++i) {
@@ -353,14 +358,16 @@ private:
     // and attaches each double to a lead (the one it shares the most notes with, when there are several).
     void autoRoles() {
         std::vector<int> tag(state.tracks.size()); bool anyTag = false;
-        for (size_t i = 0; i < state.tracks.size(); ++i) { tag[i] = roleTag(state.tracks[i].name); if (tag[i] >= 0) { state.tracks[i].role = tag[i]; anyTag = true; } }
-        for (auto& t : state.tracks) if (t.role == TrackState::Double) t.ref = -1;
+        if (rolesFromTags) for (size_t i = 0; i < state.tracks.size(); ++i) { tag[i] = roleTag(state.tracks[i].name); if (tag[i] >= 0) { state.tracks[i].role = tag[i]; anyTag = true; } }
+        const auto userRef = [&](size_t d) { const int r = state.tracks[d].ref; return !rolesFromTags && r >= 0 && r < (int)state.tracks.size() && r != (int)d; };
+        for (size_t d = 0; d < state.tracks.size(); ++d) if (state.tracks[d].role == TrackState::Double && !userRef(d)) state.tracks[d].ref = -1;
+        const auto sameGroup = [&](size_t a, size_t b) { return !state.explicitGroups || state.tracks[a].group == state.tracks[b].group; };
         // tagged doubles: the lead (tagged or detected) they share the most notes with
         auto sameNotes = [&](size_t d, size_t r) { const auto &A = learned[d], &B = learned[r]; size_t same = 0;
             for (size_t t = 0; t < std::min(A.f0.size(), B.f0.size()); ++t) if (A.f0[t] > 0 && B.f0[t] > 0 && std::abs(1200 * std::log2(A.f0[t] / B.f0[t])) < 50) ++same; return same; };
         for (size_t d = 0; d < state.tracks.size(); ++d) {
-            if (state.tracks[d].role != TrackState::Double) continue; size_t best = 0; int ref = -1;
-            for (size_t r = 0; r < state.tracks.size(); ++r) if (r != d && state.tracks[r].role == TrackState::Lead) { const size_t m = sameNotes(d, r); if (ref < 0 || m > best) { best = m; ref = (int)r; } }
+            if (state.tracks[d].role != TrackState::Double || state.tracks[d].ref >= 0) continue; size_t best = 0; int ref = -1;
+            for (size_t r = 0; r < state.tracks.size(); ++r) if (r != d && state.tracks[r].role == TrackState::Lead && sameGroup(d, r)) { const size_t m = sameNotes(d, r); if (ref < 0 || m > best) { best = m; ref = (int)r; } }
             state.tracks[d].ref = ref; if (ref < 0) AM_LOG(Warn) << state.tracks[d].name << " is a double but there is no lead: tag one track [lead]";
         }
         AM_LOG(Info) << "roles" << (anyTag ? " (name tags applied)" : "") << ":\n" << summary();
@@ -415,7 +422,8 @@ private:
         y.scale((float)dbToGain(s.ghostLevelDb)); AM_LOG(Debug) << "ghost notes: " << notes << " notes"; return y;
     }
     Reverb rev_; std::string revKey_, revOutKey_; Stereo revOut_;
-    std::string lvKey_; std::vector<std::vector<float>> lvB_; std::vector<double> lvMB_;   // level stage cache
+    struct LvCache { std::string key; std::vector<std::vector<float>> B; std::vector<double> MB; };
+    std::map<int, LvCache> lv_;   // level stage cache, per L1 group (the key holds the members, so a changed group re-measures)
     // ---------------------------------------------------------------- level stage (after the doubles)
     // Aligned voices reinforce each other, so the vocal group gets louder and the doubles more forward. levelMode 1 solves
     // one gain per vocal-group source (lead, double, other, printed FX) so each one's share of the group sum (<x_i,S>/<S,S>,
@@ -426,10 +434,15 @@ public:
 private:
     template <class Aud, class Gains>
     void levelStage(const ProjectState& s, RenderResult& R, Aud audible, Gains gains) {
-        // members: the session graph's L1 group (vocal sources from the roles until the groups UI owns them), in track order
+        // every L1 group of the session graph (the vocal sources from the roles, or the groups the user made: 4.3)
+        const SessionGraph graph = SessionGraph::fromProject(s);
+        for (int grp : graph.l1Groups()) levelStageGroup(s, graph, grp, R, audible, gains);
+    }
+    template <class Aud, class Gains>
+    void levelStageGroup(const ProjectState& s, const SessionGraph& graph, int grp, RenderResult& R, Aud audible, Gains gains) {
         const size_t n = length(); std::vector<size_t> G; bool processed = false;
-        const SessionGraph graph = SessionGraph::fromProject(s); const int grp = graph.l1Group(); if (grp < 0) return;
         const int mode = graph[grp].set.levelMode; if (mode < 0) return;
+        auto& C = lv_[grp]; auto& lvKey_ = C.key; auto& lvB_ = C.B; auto& lvMB_ = C.MB;
         for (int ti : graph.l1Tracks(grp)) { const size_t i = (size_t)ti; if (audible(i)) { G.push_back(i); processed |= s.tracks[i].role == TrackState::Double && R.stems[i].size(); } }
         if (!processed || G.size() < 2) return;
         auto stemOrDry = [&](size_t i) { if (R.stems[i].size()) return R.stems[i]; Stereo x = audio[i]; float gl, gr; gains(i, gl, gr); for (size_t k = 0; k < n; ++k) { x.L[k] *= gl; x.R[k] *= gr; } return x; };

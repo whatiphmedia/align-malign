@@ -31,6 +31,7 @@ struct GraphNode {
     int ref = -1;             // user-picked reference
     int track = -1;           // Studio track index (L1 clip / L2 track), -1 for groups, buses, Main
     std::vector<int> children;
+    std::vector<int> feeds;   // more nodes this one's output depends on (a return: every track that can send to it)
     NodeSettings set;
 };
 
@@ -43,6 +44,7 @@ public:
         return n.id;
     }
     bool setInput(int node, int input) { if (!valid(node) || !valid(input) || node == input || reaches(input, node)) return false; nodes_[(size_t)node].input = input; return true; }
+    bool addFeed(int node, int from) { if (!valid(node) || !valid(from) || node == from || reaches(from, node)) return false; nodes_[(size_t)node].feeds.push_back(from); return true; }
     size_t size() const { return nodes_.size(); }
     const GraphNode& operator[](int i) const { return nodes_[(size_t)i]; }
     GraphNode& at(int i) { return nodes_[(size_t)i]; }
@@ -56,6 +58,7 @@ public:
         const auto& n = nodes_[(size_t)i]; std::vector<int> d = n.children;
         if (valid(n.input)) { d.push_back(n.input); const int g = nodes_[(size_t)n.input].parent; if (valid(g) && nodes_[(size_t)g].level == NodeLevel::L1) d.push_back(g); }
         if (valid(n.ref)) d.push_back(n.ref);
+        d.insert(d.end(), n.feeds.begin(), n.feeds.end());
         return d;
     }
     // true if `from`'s output depends (directly or not) on `to`
@@ -82,6 +85,7 @@ public:
     // L1 members of a group, in track order (the level stage's order)
     std::vector<int> l1Tracks(int group) const { std::vector<int> t; for (int c : nodes_[(size_t)group].children) if (nodes_[(size_t)c].track >= 0) t.push_back(nodes_[(size_t)c].track); std::sort(t.begin(), t.end()); return t; }
     int l1Group() const { for (auto& n : nodes_) if (n.level == NodeLevel::L1 && n.track < 0) return n.id; return -1; }
+    std::vector<int> l1Groups() const { std::vector<int> v; for (auto& n : nodes_) if (n.level == NodeLevel::L1 && n.track < 0) v.push_back(n.id); return v; }
 
     // The graph a Studio session implies until the groups UI owns it (4.3): name tags give roles; the vocal sources
     // (lead, doubles, other, printed FX) form one L1 group; every track is an L2 node on Main.
@@ -89,9 +93,14 @@ public:
         SessionGraph g; const int mainId = g.add(NodeLevel::L3, "Main"); g.at(mainId).set.repair = false;
         auto vocal = [](int r) { return r == TrackState::Lead || r == TrackState::Double || r == TrackState::Other || r == TrackState::PrintedFx; };
         int grp = -1; std::vector<int> clip(s.tracks.size(), -1);
-        for (size_t i = 0; i < s.tracks.size(); ++i) if (vocal(s.tracks[i].role)) { if (grp < 0) grp = g.add(NodeLevel::L1, "Vocal group"); clip[i] = g.add(NodeLevel::L1, s.tracks[i].name, grp, (int)i); }
+        if (s.explicitGroups) {   // 4.3: the groups the user made, each with its own level mode
+            for (auto& G : s.groups) { const int gi = g.add(NodeLevel::L1, G.name, -1); g.at(gi).set.levelMode = G.levelMode;
+                for (size_t i = 0; i < s.tracks.size(); ++i) if (s.tracks[i].group == G.id) clip[i] = g.add(NodeLevel::L1, s.tracks[i].name, gi, (int)i); }
+        } else
+            for (size_t i = 0; i < s.tracks.size(); ++i) if (vocal(s.tracks[i].role)) { if (grp < 0) grp = g.add(NodeLevel::L1, "Vocal group"); clip[i] = g.add(NodeLevel::L1, s.tracks[i].name, grp, (int)i); }
         for (size_t i = 0; i < s.tracks.size(); ++i) { const auto& t = s.tracks[i];
-            if (t.role == TrackState::Double && t.ref >= 0 && t.ref < (int)clip.size() && clip[(size_t)t.ref] >= 0) g.setRef(clip[i], clip[(size_t)t.ref]); }
+            if (t.role == TrackState::Double && t.ref >= 0 && t.ref < (int)clip.size() && clip[i] >= 0 && clip[(size_t)t.ref] >= 0
+                && g[clip[i]].parent == g[clip[(size_t)t.ref]].parent) g.setRef(clip[i], clip[(size_t)t.ref]); }
         for (size_t i = 0; i < s.tracks.size(); ++i) { const int n = g.add(NodeLevel::L2, s.tracks[i].name, mainId, (int)i); if (clip[i] >= 0) g.setInput(n, clip[i]); }
         if (grp >= 0) g.at(grp).set.levelMode = s.levelMode;
         return g;
