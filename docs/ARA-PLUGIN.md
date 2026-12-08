@@ -1,33 +1,61 @@
-# Auto Malign ARA 0.1.2 (ARA phase 2: shell + learning)
+# Auto Malign ARA 0.1.9 (ARA phase 3: processing + playback)
 
-What it does now: learns every clip that uses it, as one session. It does **not** process audio yet (phase 3): clips play dry, resampled to the set's rate.
+What it does now: learns every clip that uses it, as one session, and **plays the processed session**. Clips on Double tracks play flam-fixed and split. With Pocket on, Beat tracks play pocketed. Other clips play dry, resampled to the set's rate. The session effects (reverb, delay, throws, freeze...) play on the Main track device.
 
 ## Install
 Copy `Auto Malign ARA.vst3` to `C:\Program Files\Common Files\VST3\`, then rescan plugins in Live 13.
-The probe can stay installed. Remove it once you no longer need it.
 
 ## Where to put it (Live 13, Arrangement View)
 | Place | What it does | Needed? |
 |---|---|---|
-| **Clip View > ARA slot** on each audio clip | Joins that clip to the Auto Malign session: it is read, learned and (from phase 3) processed. | **Yes: every clip you want aligned.** |
-| Track device (Device View) | A plain instance: audio passes through. It doesn't learn or process. It only opens the same session window. | No (from phase 4: an optional per-track panel) |
-| Main track device | The same, today. From phase 4: the session window (big knob, Master finishing). | Not yet |
+| **Clip View > ARA slot** on each audio clip (the **clip instance**) | Joins that clip to the session. The clip is read, learned and processed. | **Yes: every clip you want in the session.** |
+| Track device on an audio track (a **track instance**) | Passes audio through and opens the session window. | No |
+| Device on the **Main** track (the **Main instance**) | Plays the session effects. It turns on by itself when Live reports the track name "Main". Otherwise, tick **Play session FX here**. | Only when an effect is on |
 
-- All clips with Auto Malign ARA in one set form **one session**, across tracks. Clips without it are not part of the session.
-- One clip takes one ARA plugin. Other clips can still use Melodyne.
-- Don't also put the normal **Auto Malign** VST3 on those tracks. It would learn the same audio a second time.
-- The window's first line says where that instance sits (clip or track device).
+- All clips with Auto Malign ARA in one set form **one session**, across tracks.
+- Turn on **Play session FX here** on exactly one device. The status line warns when more than one plays.
+- Don't also put the normal **Auto Malign** VST3 on those tracks.
+
+## Roles: you set them (name tags until the phase-4 groups UI)
+Nothing is detected or guessed. Add a tag to the **Live track name**, or name the track exactly the role word (`lead`, `double`, `fx`...):
+| Tag | Role | What happens |
+|---|---|---|
+| `[lead]` | lead | the reference of the vocals: never changed |
+| `[double]` | double | flam-fixed to its lead and split (with several leads: the one it shares the most notes with) |
+| `[harmony]` | harmony | in the vocal bus, not time-corrected |
+| `[beat]` | beat | gets the phase pocket (when Pocket is on) |
+| `[fx]` | printed FX | a printed effect WAV (e.g. the vocals' reverb): part of the vocal bus, not used for phrase/gap triggers or as an effect source |
+| `[return]` | return | a real return (send) track: left out |
+
+An untagged track has no role (other).
+
+## What 0.1.7 changes in the sound
+- **Flam fix v2:** each double is time-warped smoothly onto the lead's consonants (pitch kept, no cuts), so nothing repeats or drops out. Offsets under 5 ms are left alone.
+- **Doubles keep their pan.** The preset "Doubles: tight" still centres them.
+- **Level stage, "balance as recorded":** after alignment, each vocal-group track gets one gain, so its share of the group and the group's level match the recording.
+- **Pocket default: 50 %.**
+
+## Controls in the debug window (until the phase-4 UI)
+- **Preset...**: applies a Studio preset.
+- **Bypass (A/B)**: every clip plays dry, with no effects. Instant.
+- **Listen: changes only**: clips play only what Auto Malign changes (processed minus dry). Silence means nothing is processed there.
+- **Doubles** and **Pocket** toggles.
+- The settings are saved in the Live set.
+- The second status line shows what is processed, where the effects play, the tempo source (Live or detected) and the render time.
 
 ## Test in Live 13 (Arrangement View)
-1. Add **Auto Malign ARA** in Clip View to the clips on 2+ audio tracks. Include one clip at another sample rate (e.g. a 48 kHz file in a 44.1 kHz set).
-2. Open the device. The top panel shows the session: tracks, clips, role, phrases/onsets, % active, and how each track was learned. The bottom panel is the live log.
-3. Check:
-   - **Reading:** a `read ... via ARA` line per source. The 48 kHz clip now **plays** (resampled).
-   - **Learning:** each track says `learned`. Tempo and key are shown.
-   - **Debounced re-learn:** drag a clip along the timeline. One `sync: updated` should arrive ~0.3 s after you let go, and the track says `re-learned a-b s`, not a whole re-learn.
-   - **Cache:** save, close and reopen the set. Tracks should say `cache` and the sync should be fast.
-   - **Re-learn all** ignores the cache.
-   - **Take lanes** are listed as not in the session.
-4. Send me `Documents\Auto Malign\ARA\ara-log.txt` (or press **Copy log** and paste it).
+Use a lead vocal plus at least one double (same words and notes) on separate tracks, and a beat track.
+1. **Action:** add Auto Malign ARA to every clip of those tracks (**clip instances**).
+2. **Action:** open any clip instance and check:
+   - The Double track's role is `double of <lead>`, and the second status line shows `1 processed track(s)` (or more).
+   - Play with **Listen: changes only** on. You should hear the Double's changes; silence means nothing is processed. Then turn it off and toggle **Bypass (A/B)** while playing. Each toggle should switch at once, without a click.
+   - `tempo ... (Live)` matches the set's tempo. The log has a `Live tempo:` line; send it even when it says `none`.
+3. **Action:** drag a Double clip along the timeline while playing. Until `render v…` appears in the log, that clip plays **dry**, never stale audio. Then it plays processed again.
+4. **Action:** put a plain Auto Malign ARA device on the **Main** track (**Main instance**). Open it and check that **Play session FX here** is ticked (tick it if not). Choose the preset **Vocal space** and play: delay throws should appear on phrase ends.
+5. **Action:** with Vocal space on, export the arrangement (File > Export Audio/Video). Check that the export has the processing and the throws. The log shows `offline render waited ...` if it had to wait.
+6. **Action:** save, close and reopen the set. Vocal space should still be on (log: `archive: settings restored`, then `settings from the Live set applied`).
+7. **Action:** send me `Documents\Auto Malign\ARA\ara-log.txt` (or press **Copy log** and paste it).
+
+**Note:** warped/stretched clips are still varispeeded for learning and playback, and the session timeline starts at host time 0.
 
 Cache: `Documents\Auto Malign\ARA cache\` (safe to delete).

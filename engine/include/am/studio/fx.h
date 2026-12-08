@@ -37,10 +37,23 @@ struct Reverb {
         double n = 0; for (size_t i = 0; i < irL.size(); ++i) n += (double)irL[i] * irL[i] + (double)irR[i] * irR[i];
         const float k = (float)(1.0 / std::sqrt(n / 2 + 1e-20)); for (auto& v : irL) v *= k; for (auto& v : irR) v *= k;
     }
+    // y.L = (xL + 0.3 xR) * irL, y.R = (xR + 0.3 xL) * irR: both in one complex FFT per block (a + ib packing), silence skipped.
     Stereo process(const Stereo& x) const {
-        Stereo y(x.size());
-        const auto ll = convolve(x.L, irL, x.size()), rr = convolve(x.R, irR, x.size()), lr = convolve(x.R, irL, x.size()), rl = convolve(x.L, irR, x.size());
-        for (size_t i = 0; i < x.size(); ++i) { y.L[i] = ll[i] + 0.3f * lr[i]; y.R[i] = rr[i] + 0.3f * rl[i]; }
+        const size_t n = x.size(); Stereo y(n);
+        if (n == 0 || irL.empty() || x.energy() <= 0) return y;
+        const size_t h = irL.size(); const int B = nextPow2(std::max<size_t>(h * 4, 4096)); const size_t step = (size_t)B - h + 1;   // 4x the IR: fewer, larger blocks
+        const auto& F = fftOf(B);
+        std::vector<cplx> HL(B, 0.0), HR(B, 0.0); for (size_t i = 0; i < h; ++i) { HL[i] = irL[i]; HR[i] = irR[i]; } F.transform(HL); F.transform(HR);
+        std::vector<cplx> Z(B), Y(B);
+        for (size_t s0 = 0; s0 < n; s0 += step) {
+            std::fill(Z.begin(), Z.end(), 0.0); bool any = false;
+            for (size_t i = 0; i < step && s0 + i < n; ++i) { const float a = x.L[s0 + i] + 0.3f * x.R[s0 + i], b = x.R[s0 + i] + 0.3f * x.L[s0 + i]; Z[i] = cplx(a, b); any |= a != 0.f || b != 0.f; }
+            if (!any) continue;
+            F.transform(Z);
+            for (int k = 0; k < B; ++k) { const cplx zc = std::conj(Z[(size_t)((B - k) % B)]); const cplx A = 0.5 * (Z[k] + zc), Bk = cplx(0, -0.5) * (Z[k] - zc); Y[k] = A * HL[k] + cplx(0, 1) * (Bk * HR[k]); }
+            F.transform(Y, true);
+            for (int i = 0; i < B && s0 + i < n; ++i) { y.L[s0 + i] += (float)(Y[i].real() / B); y.R[s0 + i] += (float)(Y[i].imag() / B); }
+        }
         return y;
     }
 };

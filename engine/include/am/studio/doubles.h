@@ -1,13 +1,15 @@
 // Auto Malign Studio: vocal doubles.
-//  flamFix: line a double's consonants up with its reference: overall offset first (best consonant agreement within
-//           +-40 ms), then each confidently matched syllable is moved whole (cut 15 ms before the onset, 8 ms
-//           crossfade). Nothing is stretched or pitch-bent; unmatched syllables are left alone.
+//  flamFix (v2): line a double's consonants up with its reference, transparently. Overall offset (+-40 ms), anchors
+//           per reference consonant (+-25 ms around it, corr > 0.6, neighbour outliers dropped, < 5 ms left alone),
+//           an offset curve held flat at consonants and ramped between (max 6 % stretch while singing), applied with a
+//           pitch-preserving WSOLA warp. No cuts: nothing repeats or drops out; with no offset the output is the input.
 //  split:   per time-frequency bin (smoothed ~46 ms and 1/6 octave) the double = common part (its local projection on
 //           the reference, phase-locked to it) + difference (the rest). Mono combing lives only in the common part,
 //           so locking it removes the comb; the difference sums by power.
 #pragma once
 #include "learn.h"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <vector>
 
@@ -30,31 +32,30 @@ inline double coincide(const std::vector<float>& re, const std::vector<float>& d
 }
 } // namespace detail
 
-// Move whole syllables of `dub` by `lags` (samples, dub later = positive) at the given reference onsets.
-inline std::vector<float> moveSyllables(const std::vector<float>& dub, std::vector<std::pair<size_t, long>> matches, int sr) {
-    if (matches.empty()) return dub;
-    std::sort(matches.begin(), matches.end());
-    const size_t n = dub.size(), xf = (size_t)(0.008 * sr), pre = (size_t)(0.015 * sr);
-    struct Seg { size_t a, b; long lag; };
-    std::vector<Seg> segs; segs.push_back({ 0, matches[0].first > pre ? matches[0].first - pre : 0, 0 });
-    for (size_t k = 0; k < matches.size(); ++k) {
-        const size_t a = matches[k].first > pre ? matches[k].first - pre : 0;
-        const size_t b = k + 1 < matches.size() ? (matches[k + 1].first > pre ? matches[k + 1].first - pre : 0) : n;
-        segs.push_back({ a, b, matches[k].second });
-    }
-    std::vector<float> out(n, 0.f);
-    for (auto& s : segs) {
-        if (s.b <= s.a) continue;
-        const size_t a0 = s.a > xf ? s.a - xf : 0, b0 = std::min(n, s.b + xf);
-        for (size_t i = a0; i < b0; ++i) {
-            double w = 1.0;
-            if (s.a > 0 && i < s.a) w = (double)(i - a0) / std::max<size_t>(1, s.a - a0);
-            if (s.b < n && i >= s.b) w = 1.0 - (double)(i - s.b) / std::max<size_t>(1, b0 - s.b);
-            const long j = (long)i + s.lag;
-            if (j >= 0 && (size_t)j < n) out[i] += (float)(w * dub[(size_t)j]);
+// Pitch-preserving time warp: output sample t plays source t + off[t / hop] (off in samples, per `hop` frame).
+// WSOLA: Hann frames of N, hop N/2 (sums to 1); each frame starts where the offset wants it, nudged within +-tol to the
+// best waveform match with the natural continuation of the previous frame. Where the offset is constant the nudge is 0
+// and the frames tile the source exactly.
+inline std::vector<float> warpWsola(const std::vector<float>& x, const std::vector<double>& off, size_t hop, int sr) {
+    const size_t n = x.size(); const int N = sr >= 88200 ? 2048 : 1024, H = N / 2; const long tol = (long)(0.004 * sr);
+    std::vector<float> win(N), out(n + N, 0.f); for (int i = 0; i < N; ++i) win[i] = (float)(0.5 - 0.5 * std::cos(2 * M_PI * i / N));
+    auto at = [&](long i) { return i >= 0 && (size_t)i < n ? x[(size_t)i] : 0.f; };
+    auto offAt = [&](long t) { if (off.empty()) return 0.0; const size_t f = (size_t)std::max(0L, t) / hop; return off[std::min(f, off.size() - 1)]; };
+    long prev = LONG_MIN;
+    for (long t = -H; t < (long)n; t += H) {
+        const long want = t + (long)std::lround(offAt(t + H));
+        long q = want;
+        if (prev != LONG_MIN) {
+            const long nat = prev + H;
+            if (std::labs(nat - want) <= 1) q = nat;
+            else {   // best match of this frame's first half with the continuation of the previous frame
+                double bc = -1e30; for (long c = want - tol; c <= want + tol; ++c) { double v = 0; for (int i = 0; i < H; i += 2) v += (double)at(c + i) * at(nat + i); if (v > bc) { bc = v; q = c; } }
+            }
         }
+        for (int i = 0; i < N; ++i) { const long o = t + i; if (o >= 0 && o < (long)out.size()) out[(size_t)o] += win[i] * at(q + i); }
+        prev = q;
     }
-    return out;
+    out.resize(n); return out;
 }
 
 inline std::vector<float> flamFix(const std::vector<float>& dub, const std::vector<float>& ref, const TrackLearn& refL, const TrackLearn& dubL,
@@ -66,21 +67,51 @@ inline std::vector<float> flamFix(const std::vector<float>& dub, const std::vect
     const auto re = detail::hfEnvelope(ref, sr), de = detail::hfEnvelope(dub, sr);
     int bestMs = 0; double bestC = -3;
     for (int ms = -40; ms <= 40; ms += 5) { const double c = detail::coincide(re, de, ons, sr, (long)(ms * 1e-3 * sr)); if (c > bestC) { bestC = c; bestMs = ms; } }
-    const long g = (long)(bestMs * 1e-3 * sr * amount);
-    std::vector<float> f(dub.size(), 0.f);
-    for (size_t i = 0; i < dub.size(); ++i) { const long j = (long)i + g; if (j >= 0 && (size_t)j < dub.size()) f[i] = dub[(size_t)j]; }
-    const auto fe = detail::hfEnvelope(f, sr);
-    std::vector<std::pair<size_t, long>> mt;
-    const long L = (long)(0.05 * sr), step = std::max(1L, (long)(0.0005 * sr)); const size_t pre = sr / 50, len = (size_t)(0.07 * sr);
+    // anchors: the total offset (overall + local) per matched reference consonant, searched +-25 ms around the overall
+    const long g = (long)(bestMs * 1e-3 * sr), L = (long)(0.025 * sr), step = std::max(1L, (long)(0.0005 * sr));
+    const size_t pre = sr / 50, len = (size_t)(0.07 * sr), reach = (size_t)(L + std::labs(g));
+    std::vector<std::pair<size_t, double>> an;
     for (auto o : ons) {
-        if (o < pre + (size_t)L || o + len + (size_t)L > ref.size()) continue;
+        if (o < pre + reach || o + len + reach > ref.size()) continue;
         double bc = -3; long bl = 0;
-        for (long k = -L; k <= L; k += step) { const double c = detail::corrAt(re, o - pre, fe, (long)(o - pre) + k, len); if (c > bc) { bc = c; bl = k; } }
-        if (bc > 0.6) mt.push_back({ o, (long)std::lround(bl * amount) });
+        for (long k = g - L; k <= g + L; k += step) { const double c = detail::corrAt(re, o - pre, de, (long)(o - pre) + k, len); if (c > bc) { bc = c; bl = k; } }
+        if (bc > 0.6) an.push_back({ o, (double)bl });
     }
-    auto out = moveSyllables(f, mt, sr);
+    // drop outliers: more than 12 ms from the median of their neighbours (2 each side)
+    {
+        std::vector<std::pair<size_t, double>> keep; const double lim = 0.012 * sr;
+        for (size_t i = 0; i < an.size(); ++i) {
+            std::vector<double> nb; for (size_t j = (i >= 2 ? i - 2 : 0); j < std::min(an.size(), i + 3); ++j) if (j != i) nb.push_back(an[j].second);
+            if (nb.empty()) { keep.push_back(an[i]); continue; }
+            std::nth_element(nb.begin(), nb.begin() + nb.size() / 2, nb.end());
+            if (std::abs(an[i].second - nb[nb.size() / 2]) <= lim) keep.push_back(an[i]);
+        }
+        an.swap(keep);
+    }
+    // transparency: offsets inside the fusion window (< 5 ms) stay untouched; the amount scales the rest
+    const double dead = 0.005 * sr; for (auto& a : an) a.second = std::abs(a.second) < dead ? 0.0 : a.second * amount;
+    // offset curve per 10 ms frame: flat +-30 ms around each anchor (consonants are never stretched), ramps between,
+    // then rate-limited to 6 % while the double sings (in its silences the offset may jump freely)
+    const size_t hop = dubL.hopL > 0 ? (size_t)dubL.hopL : (size_t)(sr / 100), F = dub.size() / hop + 1;
+    std::vector<double> off(F, 0.0);
+    if (!an.empty()) {
+        const double hold = 0.03 * sr;
+        for (size_t f = 0; f < F; ++f) {
+            const double t = (double)(f * hop); size_t k = 0; while (k < an.size() && (double)an[k].first + hold < t) ++k;
+            if (k < an.size() && std::abs((double)an[k].first - t) <= hold) off[f] = an[k].second;
+            else if (k == 0) off[f] = an[0].second;
+            else if (k >= an.size()) off[f] = an.back().second;
+            else { const double t0 = an[k - 1].first + hold, t1 = an[k].first - hold, u = t1 > t0 ? (t - t0) / (t1 - t0) : 1.0; off[f] = an[k - 1].second + std::clamp(u, 0.0, 1.0) * (an[k].second - an[k - 1].second); }
+        }
+        const double maxStep = 0.06 * (double)hop; auto activeAt = [&](size_t f) { return f < dubL.active.size() ? dubL.active[f] != 0 : true; };
+        for (size_t f = 1; f < F; ++f) if (activeAt(f)) off[f] = std::clamp(off[f], off[f - 1] - maxStep, off[f - 1] + maxStep);
+        for (size_t f = F - 1; f-- > 0;) if (activeAt(f)) off[f] = std::clamp(off[f], off[f + 1] - maxStep, off[f + 1] + maxStep);
+    }
+    bool any = false; for (double v : off) any |= std::abs(v) >= 0.5;
+    auto out = any ? warpWsola(dub, off, hop, sr) : dub;
     if (rep) {
-        rep->overallMs = bestMs * amount; rep->moved = (int)mt.size(); rep->considered = (int)ons.size();
+        int moved = 0; for (auto& a : an) moved += a.second != 0.0;
+        rep->overallMs = bestMs * amount; rep->moved = moved; rep->considered = (int)ons.size();
         rep->alignBefore = detail::coincide(re, de, ons, sr); rep->alignAfter = detail::coincide(re, detail::hfEnvelope(out, sr), ons, sr);
     }
     return out;

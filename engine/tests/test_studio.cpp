@@ -157,17 +157,79 @@ int main() {
         check(last > 0 && sawUndo, "debug log: actions are logged with timestamps and can be read back");
     }
     {   // 9. a whole session from files: load, learn, roles, render, export
-        std::filesystem::create_directories(tmp + "am_sess"); writeWav(tmp + "am_sess/song lead.wav", lead, sr); writeWav(tmp + "am_sess/song dub L.wav", dub, sr);
+        std::filesystem::create_directories(tmp + "am_sess"); writeWav(tmp + "am_sess/song lead [lead].wav", lead, sr); writeWav(tmp + "am_sess/song dub L [double].wav", dub, sr);
         Stereo beat(lead.size()); for (size_t i = 0; i < beat.size(); ++i) { const double t = (double)i / sr; const double ph = std::fmod(t, 0.5); beat.L[i] = beat.R[i] = (float)(0.5 * std::exp(-ph * 30) * std::sin(2 * M_PI * 60 * t)); }
-        writeWav(tmp + "am_sess/song instrumental.wav", beat, sr);
+        writeWav(tmp + "am_sess/song instrumental [beat].wav", beat, sr);
         Studio st; const bool loaded = st.loadFolder(tmp + "am_sess"); st.learnAll();
         int leads = 0, doubles = 0, beats = 0; for (auto& t : st.state.tracks) { leads += t.role == TrackState::Lead; doubles += t.role == TrackState::Double; beats += t.role == TrackState::Beat; }
         std::printf("%s", st.summary().c_str());
-        check(loaded && leads == 1 && doubles == 1 && beats == 1 && std::abs(st.bpm() - 120) < 3, "session: stems load, the double is found with its lead, the beat by name, tempo 120 BPM");
+        check(loaded && leads == 1 && doubles == 1 && beats == 1 && std::abs(st.bpm() - 120) < 3, "session: stems load, roles from the tags (double attached to its lead), tempo 120 BPM");
         st.applyPresetNamed("Doubles: wide and mono-safe"); st.set("rollOn", 1); st.set("rrOn", 1);
         const auto R = st.render(); const bool ex = st.exportAll(tmp + "am_sess_out", R);
         bool finite = true; for (size_t i = 0; i < R.mix.size(); ++i) finite &= std::isfinite(R.mix.L[i]) && std::isfinite(R.mix.R[i]);
         check(ex && finite && R.mix.peak() > 0 && std::filesystem::exists(tmp + "am_sess_out/Mix.wav") && std::filesystem::exists(tmp + "am_sess_out/FX Roll.wav"), "render + export: processed stems, effect layers and the mix are written");
+    }
+    {   // 10. host mode (ARA): only processed tracks get stems, extras match the default render
+        const int hsr = 22050;
+        const std::vector<std::pair<double, double>> hp = { { 0.4, 1.4 }, { 1.9, 3.0 } };
+        const auto hl = voice(hsr, 3.6, hp, 220, 0, 1), hd = voice(hsr, 3.6, hp, 220 * 1.003, 0.02, 2, -0.5);
+        Stereo hb(hl.size()); for (size_t i = 0; i < hb.size(); ++i) { const double t = (double)i / hsr; hb.L[i] = hb.R[i] = (float)(0.3 * std::exp(-std::fmod(t, 0.5) * 30) * std::sin(2 * M_PI * 60 * t)); }
+        std::vector<TrackState> ts(3); ts[0].name = "Lead"; ts[1].name = "Double"; ts[2].name = "Beat";
+        Studio st; st.setSession({ hl, hd, hb }, ts, hsr); st.learnMissing();
+        st.state.tracks[0].role = TrackState::Lead; st.state.tracks[0].ref = -1; st.state.tracks[1].role = TrackState::Double; st.state.tracks[1].ref = 0; st.state.tracks[2].role = TrackState::Beat;
+        st.relearnVocals(); st.state.pocketOn = 0; st.state.masterDb = 0; st.state.doublesOn = 1; st.state.levelMode = -1;   // plumbing checks: no level stage
+        auto maxDiff = [](const Stereo& a, const Stereo& b) { double d = 0; if (a.size() != b.size()) return 1e9; for (size_t i = 0; i < a.size(); ++i) d = std::max({ d, (double)std::abs(a.L[i] - b.L[i]), (double)std::abs(a.R[i] - b.R[i]) }); return d; };
+        const auto D = st.render(st.state), H = st.render(st.state, RenderOptions{ true });
+        check(H.stems.size() == 3 && H.stems[0].size() == 0 && H.stems[2].size() == 0 && H.stems[1].size() == hl.size(), "host render: Lead and Beat (pocket off) have no stem, the Double has one");
+        check(maxDiff(H.stems[1], D.stems[1]) < 1e-5 && D.stems[1].peak() > 0, "host render: the Double's stem equals the default render's");
+        check(H.mix.size() == 0 && H.original.size() == 0 && H.layers.empty(), "host render: mix, original and layers are left empty");
+        Stereo sum(hl.size()); for (auto& x : D.stems) sum.add(x); sum.add(D.extras);
+        check(maxDiff(sum, D.mix) < 1e-4, "default render: mix is the sum of the stems and the extras (master 0 dB)");
+        // with effects on, extras match between the two modes
+        st.state.throwsOn = 1; st.state.tracks[0].sendRevDb = -6;
+        const auto D2 = st.render(st.state), H2 = st.render(st.state, RenderOptions{ true });
+        std::printf("    host extras: peak %.3g, max diff to the default render %.2e\n", D2.extras.peak(), maxDiff(H2.extras, D2.extras));
+        check(D2.extras.peak() > 1e-4 && maxDiff(H2.extras, D2.extras) < 1e-4, "host render: extras (throws, send reverb) match the default render's");
+        check(H2.stems[0].size() == 0 && maxDiff(H2.stems[1], D2.stems[1]) < 1e-5, "host render: stems unchanged by effects");
+        ProjectState byp = st.state; byp.bypass = 1; const auto HB = st.render(byp, RenderOptions{ true });
+        bool allEmpty = true; for (auto& x : HB.stems) allEmpty &= x.size() == 0;
+        check(allEmpty && HB.extras.size() == 0, "host render: bypass gives no stems and no extras");
+        // pocket on: the beat becomes a processed track
+        ProjectState pk = st.state; pk.pocketOn = 1; const auto HP = st.render(pk, RenderOptions{ true });
+        check(HP.stems[2].size() == hl.size() && HP.stems[0].size() == 0, "host render: with the pocket on, the beat gets a stem");
+        {   // level stage
+            auto bandE = [&](const Stereo& x) { const auto b = Studio::bandMonoPublic(x, hsr); double e = 0; for (float v : b) e += (double)v * v; return e; };
+            auto groupE = [&](const RenderResult& R, bool dry) { Stereo sum(hl.size()); for (int i : { 0, 1 }) sum.add(dry || R.stems[i].size() == 0 ? st.audio[i] : R.stems[i]); return bandE(sum); };
+            ProjectState a1 = st.state; a1.levelMode = 1; const auto R1 = st.render(a1, RenderOptions{ true });
+            const double db1 = 10 * std::log10(groupE(R1, false) / groupE(R1, true));
+            ProjectState a0 = st.state; a0.levelMode = 0; const auto R0 = st.render(a0, RenderOptions{ true });
+            const double db0 = 10 * std::log10(bandE(R0.stems[1]) / bandE(st.audio[1]));
+            std::printf("    level stage: group sum %+.2f dB vs recorded (balance), double %+.2f dB vs its own (own level)\n", db1, db0);
+            check(std::abs(db1) < 0.3 && std::abs(db0) < 0.3, "level stage: balance restores the group sum level; own level keeps each source's level");
+        }
+        {   // flam fix v2: an already tight double is returned untouched (nothing inside the 5 ms fusion window moves)
+            std::vector<float> lm(hl.size()); for (size_t i = 0; i < hl.size(); ++i) lm[i] = hl.L[i] + hl.R[i]; TrackLearn tl = learnTrack(hl, hsr, {});
+            const auto same = flamFix(lm, lm, tl, tl, hsr, 1.0); double d = 0; for (size_t i = 0; i < lm.size(); ++i) d = std::max(d, (double)std::abs(same[i] - lm[i]));
+            check(d == 0.0, "flam fix: a double already in time is returned unchanged (no stretch, no cuts)");
+        }
+        // tempo and key order: user > host > learned
+        Studio o; o.learnedBpm = 100; o.learnedKey = { 9, true, 0 }; ProjectState ps;
+        bool t1 = o.tempoFor(ps) == 100; o.hostBpm = 90; bool t2 = o.tempoFor(ps) == 90; ps.bpm = 140; bool t3 = o.tempoFor(ps) == 140;
+        check(t1 && t2 && t3, "tempo: user, then host, then learned");
+        ProjectState pk2; bool k1 = o.keyFor(pk2).tonic == 9 && o.keyFor(pk2).minor; o.hostKeyTonic = 7; o.hostKeyMinor = false; bool k2 = o.keyFor(pk2).tonic == 7 && !o.keyFor(pk2).minor;
+        pk2.keyTonic = 2; pk2.keyMinor = 1; bool k3 = o.keyFor(pk2).tonic == 2 && o.keyFor(pk2).minor; pk2.keyTonic = 0; bool k4 = o.keyFor(pk2).tonic == 0;
+        check(k1 && k2 && k3 && k4, "key: user (tonic 0 counts), then host, then learned");
+    }
+    {   // role name tags: [double] goes to the tagged lead; [harmony] stays a vocal; [beat] is a beat
+        using am::studio::Studio; using am::studio::TrackState;
+        check(Studio::roleTag("13-Audio [lead]") == TrackState::Lead && Studio::roleTag("16 [Double R]") == TrackState::Double && Studio::roleTag("15 [harmony]") == TrackState::Other
+              && Studio::roleTag("melo [beat]") == TrackState::Beat && Studio::roleTag("verb [return]") == TrackState::Return && Studio::roleTag("verb [fx]") == TrackState::PrintedFx && Studio::roleTag("plain") == -1 && Studio::roleTag(" Double ") == TrackState::Double && Studio::roleTag("fx") == TrackState::PrintedFx && Studio::roleTag("lead vox") == -1, "roles: name tags parse");
+        const int sr2 = 22050; const std::vector<std::pair<double, double>> ph2 { { 0.2, 1.3 }, { 1.6, 2.8 } }; const auto v1 = voice(sr2, 3.0, ph2, 220, 0, 1), v2 = voice(sr2, 3.0, ph2, 220, 0.02, 2), v3 = voice(sr2, 3.0, ph2, 330, 0, 3);
+        std::vector<am::studio::Stereo> au { v1, v3, v2, v2 }; std::vector<TrackState> ts(4);
+        ts[0].name = "13 [lead]"; ts[1].name = "15 [harmony]"; ts[2].name = "16 [double]"; ts[3].name = "17 [double]";
+        Studio S; S.setSession(au, ts, sr2); S.learnMissing();
+        const auto& T = S.state.tracks;
+        check(T[0].role == TrackState::Lead && T[1].role == TrackState::Other && T[2].role == TrackState::Double && T[2].ref == 0 && T[3].ref == 0, "roles: tagged doubles attach to the tagged lead");
     }
     std::printf(fails ? "%d FAILED\n" : "all checks passed\n", fails);
     return fails ? 1 : 0;

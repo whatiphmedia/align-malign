@@ -1,8 +1,8 @@
-# Auto Malign ARA (ARA phase 2). Include after JUCE and the am_engine target are available.
+# Auto Malign ARA (ARA phase 3). Include after JUCE and the am_engine target are available.
 include(${CMAKE_CURRENT_LIST_DIR}/../ara_sdk.cmake)
 
 juce_add_plugin(AutoMalignARA
-  VERSION 0.1.2
+  VERSION 0.1.9
   COMPANY_NAME "KracKill$"
   BUNDLE_ID com.whatiphmedia.automalignara
   PLUGIN_MANUFACTURER_CODE Wiph
