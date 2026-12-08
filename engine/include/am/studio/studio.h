@@ -3,6 +3,7 @@
 #pragma once
 #include "../phantom.h"
 #include "doubles.h"
+#include "graph.h"
 #include "project.h"
 #include "undo.h"
 #include <cstring>
@@ -262,6 +263,37 @@ public:
         return R;
     }
 
+    // ------------------------------------------------------------ the whole graph, offline (phase 4.1)
+    // L1 = render() (doubles, group level stage); then each L2 node: L/R repair (gated) -> alignment (engine: Part B, passes
+    // through); then Main: L3 repair -> session FX -> level match to the unprocessed mix. Solo with "Process on solo" OFF:
+    // soloed tracks play dry (no L1, no L2) and the session FX are left out.
+    GraphResult renderGraph(const ProjectState& s, const SessionGraph& g, const GraphOptions& o = {}) {
+        GraphResult G; const size_t n = length(); G.order = g.order(); G.l2.assign(audio.size(), Stereo());
+        bool anySolo = false; for (auto& t : s.tracks) anySolo |= t.solo;
+        const bool dryOnSolo = anySolo && !o.processOnSolo; const float master = (float)dbToGain(s.masterDb);
+        auto audible = [&](size_t i) { return !s.tracks[i].mute && (!anySolo || s.tracks[i].solo); };
+        auto dry = [&](size_t i) { const auto& t = s.tracks[i]; const double gg = dbToGain(t.gainDb); const float gl = (float)(gg * std::min(1.0, 1.0 - t.pan)), gr = (float)(gg * std::min(1.0, 1.0 + t.pan));
+            Stereo x = audio[i]; for (size_t k = 0; k < n; ++k) { x.L[k] *= gl; x.R[k] *= gr; } return x; };
+        G.unprocessed = Stereo(n); for (size_t i = 0; i < audio.size(); ++i) if (audible(i)) G.unprocessed.add(dry(i));
+        if (s.bypass) { G.mix = G.unprocessed; G.mix.scale(master); G.unprocessed.scale(master); return G; }
+        const RenderResult R = render(s);   // L1 (every audible track has a stem in this mode)
+        Stereo mixIn(n);
+        for (int id : G.order) {
+            const auto& nd = g[id]; if (nd.level != NodeLevel::L2 || nd.track < 0 || nd.track >= (int)audio.size()) continue;
+            const size_t i = (size_t)nd.track; if (!audible(i)) continue;
+            const bool asDry = dryOnSolo && s.tracks[i].solo;
+            Stereo x = asDry ? dry(i) : R.stems[i];
+            if (!asDry && nd.set.repair) x = repairNode(x, sr, nd.set.creative, o.gate);
+            mixIn.add(x); G.l2[i] = std::move(x);
+        }
+        MainOptions mo; mo.processOnSolo = o.processOnSolo; mo.gate = o.gate;
+        if (const int m = g.mainNode(); m >= 0) { mo.repair = g[m].set.repair; mo.levelMode = g[m].set.levelMode; }
+        G.mix = processMain(mixIn, R.extras, G.unprocessed, sr, mo, anySolo, &G.main);
+        G.mix.scale(master); G.unprocessed.scale(master);
+        AM_LOG(Info) << "graph: " << G.order.size() << " nodes, Main level " << num(G.main.levelDb) << " dB" << (G.main.fxAdded ? "" : " (session FX left out: solo)");
+        return G;
+    }
+
     bool exportAll(const std::string& dir, const RenderResult& R, bool asFloat = false) const {
         std::filesystem::create_directories(dir); bool ok = true; char nm[16];
         for (size_t i = 0; i < R.stems.size(); ++i) { std::snprintf(nm, sizeof nm, "%02d ", (int)i + 1); ok &= writeWav(dir + "/" + nm + safe(state.tracks[i].name) + ".wav", R.stems[i], sr, asFloat); }
@@ -388,19 +420,17 @@ private:
     // Aligned voices reinforce each other, so the vocal group gets louder and the doubles more forward. levelMode 1 solves
     // one gain per vocal-group source (lead, double, other, printed FX) so each one's share of the group sum (<x_i,S>/<S,S>,
     // 100 Hz-8 kHz) and the sum's level return to the recording's; levelMode 0 matches each source to its own level.
-    static std::vector<float> bandMono(const Stereo& x, int sr) {
-        std::vector<float> y(x.size()); double hp = 0, lp = 0, px = 0; const double a = std::exp(-2 * M_PI * 100.0 / sr), b = std::exp(-2 * M_PI * 8000.0 / sr);
-        for (size_t k = 0; k < x.size(); ++k) { const double m = 0.5 * ((double)x.L[k] + x.R[k]); hp = a * (hp + m - px); px = m; lp = (1 - b) * hp + b * lp; y[k] = (float)lp; }
-        return y;
-    }
+    static std::vector<float> bandMono(const Stereo& x, int sr) { return levelBand(x, sr); }
 public:
     static std::vector<float> bandMonoPublic(const Stereo& x, int sr) { return bandMono(x, sr); }
 private:
     template <class Aud, class Gains>
     void levelStage(const ProjectState& s, RenderResult& R, Aud audible, Gains gains) {
+        // members: the session graph's L1 group (vocal sources from the roles until the groups UI owns them), in track order
         const size_t n = length(); std::vector<size_t> G; bool processed = false;
-        for (size_t i = 0; i < audio.size(); ++i) { const int r = s.tracks[i].role;
-            if (audible(i) && (r == TrackState::Lead || r == TrackState::Double || r == TrackState::Other || r == TrackState::PrintedFx)) { G.push_back(i); processed |= r == TrackState::Double && R.stems[i].size(); } }
+        const SessionGraph graph = SessionGraph::fromProject(s); const int grp = graph.l1Group(); if (grp < 0) return;
+        const int mode = graph[grp].set.levelMode; if (mode < 0) return;
+        for (int ti : graph.l1Tracks(grp)) { const size_t i = (size_t)ti; if (audible(i)) { G.push_back(i); processed |= s.tracks[i].role == TrackState::Double && R.stems[i].size(); } }
         if (!processed || G.size() < 2) return;
         auto stemOrDry = [&](size_t i) { if (R.stems[i].size()) return R.stems[i]; Stereo x = audio[i]; float gl, gr; gains(i, gl, gr); for (size_t k = 0; k < n; ++k) { x.L[k] *= gl; x.R[k] *= gr; } return x; };
         const size_t m = G.size();
@@ -419,20 +449,10 @@ private:
         std::vector<double> MA(m * m);
         for (size_t a = 0; a < m; ++a) for (size_t b = a; b < m; ++b)
             MA[a * m + b] = MA[b * m + a] = (!ch[a] && !ch[b]) ? MB[a * m + b] : dot(ch[a] ? A[a] : lvB_[a], ch[b] ? A[b] : lvB_[b]);
-        std::vector<double> g(m, 1.0);
-        auto sharesOf = [&](const std::vector<double>& M, const std::vector<double>& w, std::vector<double>& sh) { double tot = 0; sh.assign(m, 0);
-            for (size_t a = 0; a < m; ++a) { double v = 0; for (size_t b = 0; b < m; ++b) v += M[a * m + b] * w[b]; sh[a] = w[a] * v; tot += sh[a]; }
-            for (auto& v : sh) v /= std::max(tot, 1e-30); return tot; };
-        if (s.levelMode == 1) {
-            std::vector<double> sb, sa; const double eb = sharesOf(MB, std::vector<double>(m, 1.0), sb);
-            for (int it = 0; it < 40; ++it) {
-                sharesOf(MA, g, sa); for (size_t j = 0; j < m; ++j) if (sb[j] > 0.005 && sa[j] > 0.005) g[j] *= std::sqrt(sb[j] / sa[j]);
-                const double ea = sharesOf(MA, g, sa); const double k = std::sqrt(eb / std::max(ea, 1e-30)); for (auto& v : g) v *= k;
-            }
-        } else for (size_t j = 0; j < m; ++j) g[j] = std::sqrt(MB[j * m + j] / std::max(MA[j * m + j], 1e-30));
-        std::ostringstream o; o << "level stage (" << (s.levelMode == 1 ? "balance as recorded" : "own level") << "):";
+        std::vector<double> g = levelGains(mode, MB, MA, m);
+        std::ostringstream o; o << "level stage (" << (mode == 1 ? "balance as recorded" : "own level") << "):";
         for (size_t j = 0; j < m; ++j) {
-            g[j] = std::clamp(g[j], 0.25, 4.0); o << " " << s.tracks[G[j]].name << " " << num(gainToDb(g[j])) << " dB;";
+            o << " " << s.tracks[G[j]].name << " " << num(gainToDb(g[j])) << " dB;";
             if (std::abs(gainToDb(g[j])) < 0.05) continue;
             Stereo x = stemOrDry(G[j]); x.scale((float)g[j]); R.stems[G[j]] = std::move(x);
         }
