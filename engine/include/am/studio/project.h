@@ -20,11 +20,16 @@ struct TrackState {
     double gainDb = 0, pan = 0;            // on top of the stem as exported
     bool mute = false, solo = false;
     int role = Other, ref = -1;            // ref: the track a Double follows
+    int group = -1;                        // L1 group id (ProjectState::groups) when the groups UI owns them (4.3)
+    bool correct = true;                   // "Correct this node": false = the clip passes unprocessed
     double sendRevDb = -120, sendDlyDb = -120;
 };
 
 struct ProjectState {
     std::vector<TrackState> tracks;
+    // 4.3: L1 groups dictated in the groups UI. explicitGroups false = the vocal roles form one group (as before 4.3).
+    struct L1Group { int id = 0; std::string name; int levelMode = 1; };
+    std::vector<L1Group> groups; bool explicitGroups = false;
     int mode = 0;                          // 0 Mixing, 1 Producer
     double bpm = 0;                        // 0 = learned
     // division params (throwDiv, rollStartDiv, rollEndDiv, dlyDiv) hold an index: 0 = 1/1 ... 3 = 1/8 ... 6 = 1/64
@@ -182,7 +187,7 @@ inline std::string toJson(const ProjectState& s) {
     for (size_t i = 0; i < s.tracks.size(); ++i) {
         const auto& t = s.tracks[i];
         o += (i ? "," : "") + std::string("{\"name\":\"") + jsonEscape(t.name) + "\",\"path\":\"" + jsonEscape(t.path) + "\",\"gainDb\":" + num(t.gainDb) + ",\"pan\":" + num(t.pan)
-           + ",\"mute\":" + (t.mute ? "true" : "false") + ",\"solo\":" + (t.solo ? "true" : "false") + ",\"role\":" + num(t.role) + ",\"ref\":" + num(t.ref)
+           + ",\"mute\":" + (t.mute ? "true" : "false") + ",\"solo\":" + (t.solo ? "true" : "false") + ",\"role\":" + num(t.role) + ",\"ref\":" + num(t.ref) + ",\"group\":" + num(t.group) + ",\"correct\":" + (t.correct ? "true" : "false")
            + ",\"sendRevDb\":" + num(t.sendRevDb) + ",\"sendDlyDb\":" + num(t.sendDlyDb) + "}";
     }
     return o + "]}";
@@ -194,7 +199,7 @@ inline bool fromJson(const std::string& text, ProjectState& s) {
     if (auto* tr = j.get("tracks"))
         for (auto& t : tr->a) {
             TrackState ts; ts.name = t.str("name"); ts.path = t.str("path"); ts.gainDb = t.num("gainDb", 0); ts.pan = t.num("pan", 0); ts.mute = t.num("mute", 0) > 0.5; ts.solo = t.num("solo", 0) > 0.5;
-            ts.role = (int)t.num("role", 0); ts.ref = (int)t.num("ref", -1); ts.sendRevDb = t.num("sendRevDb", -120); ts.sendDlyDb = t.num("sendDlyDb", -120); n.tracks.push_back(ts);
+            ts.role = (int)t.num("role", 0); ts.ref = (int)t.num("ref", -1); ts.group = (int)t.num("group", -1); ts.correct = t.num("correct", 1) > 0.5; ts.sendRevDb = t.num("sendRevDb", -120); ts.sendDlyDb = t.num("sendDlyDb", -120); n.tracks.push_back(ts);
         }
     s = n; return true;
 }

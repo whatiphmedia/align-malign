@@ -20,6 +20,7 @@
 #include "am/ara/resample.h"
 #include "am/ara/session_map.h"
 #include "am/ara/live_set.h"
+#include "am/ara/groups.h"
 #include <future>
 #include "am/studio/studio.h"
 #include <atomic>
@@ -34,7 +35,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.2.0";
+static const char* kVersion = "0.3.1";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -181,7 +182,7 @@ static Registry& registry() { static Registry r; return r; }
 // Milestone 4.2: the set as the AutoMalign Remote Script reports it (UDP 127.0.0.1:47866, JSON "am": 2): routing,
 // solo, L_up of every instance. One listener per process, alive while any instance exists. Audio threads read the
 // latest set through tryGet (never waits); no packet for 3 s = "Live link not connected" (solo detection off).
-static std::atomic<bool> gProcessOnSolo { false };   // Process on solo (default OFF); 4.3 moves it into the archive
+static std::atomic<bool> gProcessOnSolo { false };   // Process on solo (default OFF); persisted in the groups model (archive v2, 4.3)
 
 class LiveSetLink : private Thread
 {
@@ -481,6 +482,7 @@ public:
         LiveSetLink::get().retain();
         registry().add (this);
         debounce.fn = [this] { queueSync (false); };
+        studio.rolesFromTags = false;   // 4.3: the groups model owns the roles (tags are read once, for a new clip)
         AM_LOG (Info) << "ARA document controller created";
         MessageManager::callAsync ([this, alive = std::weak_ptr<bool> (aliveFlag)] { if (! alive.expired()) startTimer (1000); });
     }
@@ -509,6 +511,27 @@ public:
         if (id == "delta") { gDelta = v > 0.5; AM_LOG (Info) << "listen: " << (gDelta ? "changes only" : "full"); return; }
         if (id == "bypass") { gBypass = v > 0.5; AM_LOG (Info) << "bypass " << (gBypass ? "on" : "off"); queueEdit ([this, v] { studio.set ("bypass", v); }, false); return; }
         queueEdit ([this, id, v] { studio.set (id, v); });
+    }
+
+    // ------------------------------------------------------------ groups UI (4.3), message thread
+    struct GroupsView { sm::GroupsModel model; std::vector<sm::AraTrack> ara; std::vector<String> status; std::vector<int> ref; };   // ref: resolved lead (track index) per ARA track
+    GroupsView groupsView (const sm::LiveSet* live)
+    {
+        GroupsView v; bool added = false;
+        {
+            std::lock_guard<std::mutex> g (statusLock);
+            added = sm::syncModel (model, araTracks, live);
+            v.model = model; v.ara = araTracks; v.status = clipStatus;
+            for (size_t i = 0; i < araTracks.size(); ++i) v.ref.push_back (i < mirror.tracks.size() ? mirror.tracks[i].ref : -1);
+        }
+        if (added) queueEdit ([this] { writeGroupsFiles(); }, false);
+        return v;
+    }
+    // An edit of the model. clips = roles / leads / groups / Correct of L1 changed: re-apply them and re-render.
+    void editGroups (std::function<void (sm::GroupsModel&)> fn, bool clips)
+    {
+        { std::lock_guard<std::mutex> g (statusLock); fn (model); gProcessOnSolo = model.global.processOnSolo; }
+        queueEdit ([this, clips] { if (clips) applyModel (true); writeGroupsFiles(); }, clips);
     }
 
 protected:
@@ -547,31 +570,98 @@ protected:
     // ------------------------------------------------------------ renderers
     ARAPlaybackRenderer* doCreatePlaybackRenderer() noexcept override { return new AmRenderer (getDocumentController(), store, processLock, slot); }
 
-    // ------------------------------------------------------------ archive: the session settings (.amsession JSON)
-    // v1 = header + settings JSON. The per-track roles are detected again on load (role editing arrives in phase 4).
+    // ------------------------------------------------------------ archive: the session settings (.amsession JSON) + groups
+    // v2 (4.3) = header + settings JSON + groups model JSON (roles, leads, groups, per-node settings, Process on solo).
+    // v1 = header + settings JSON: the roles come from the name tags, read once per clip.
     bool doStoreObjectsToStream (ARAOutputStream& out, const ARAStoreObjectsFilter*) noexcept override
     {
-        std::string json; { std::lock_guard<std::mutex> g (statusLock); json = st::toJson (mirror); }
-        AM_LOG (Info) << "archive: stored the settings (" << (int) json.size() << " bytes)";
-        return out.writeString (kArchiveV1) && out.writeString (json);
+        std::string json, groups;
+        { std::lock_guard<std::mutex> g (statusLock); json = st::toJson (mirror); groups = model.toJson(); }
+        AM_LOG (Info) << "archive v2: stored the settings (" << (int) json.size() << " bytes) and the groups (" << (int) groups.size() << " bytes)";
+        return out.writeString (kArchiveV2) && out.writeString (json) && out.writeString (groups);
     }
     bool doRestoreObjectsFromStream (ARAInputStream& in, const ARARestoreObjectsFilter*) noexcept override
     {
         const String head = in.readString();
         if (in.failed()) return false;
-        if (head != kArchiveV1) { AM_LOG (Info) << "archive: " << head << " (no settings)"; return true; }
+        const bool v2 = head == kArchiveV2;
+        if (! v2 && head != kArchiveV1) { AM_LOG (Info) << "archive: " << head << " (no settings)"; return true; }
         const String json = in.readString();
+        if (in.failed()) return false;
+        const String groups = v2 ? in.readString() : String();
         if (in.failed()) return false;
         st::ProjectState s;
         if (! st::fromJson (json.toStdString(), s)) { AM_LOG (Warn) << "archive: settings unreadable, using defaults"; return true; }
-        std::lock_guard<std::mutex> g (statusLock);
-        restored = std::make_unique<st::ProjectState> (s); mirror = s; mirror.tracks.clear();
-        AM_LOG (Info) << "archive: settings restored";
+        sm::GroupsModel m; const bool haveGroups = v2 && sm::GroupsModel::fromJson (groups.toStdString(), m); const int nClips = (int) m.clips.size();
+        if (v2 && ! haveGroups) AM_LOG (Warn) << "archive v2: groups unreadable, the name tags are read again";
+        {
+            std::lock_guard<std::mutex> g (statusLock);
+            restored = std::make_unique<st::ProjectState> (s); mirror = s; mirror.tracks.clear();
+            if (haveGroups) { model = std::move (m); gProcessOnSolo = model.global.processOnSolo; }
+        }
+        AM_LOG (Info) << "archive " << (v2 ? "v2" : "v1 (migrated: roles from the name tags, once)") << ": settings restored"
+                      << (haveGroups ? ", groups restored (" + String (nClips) + " clips)" : String());
+        if (haveGroups) queueEdit ([this] { applyModel (true); writeGroupsFiles(); });
         return true;
     }
 
 private:
     static constexpr const char* kArchiveV1 = "Auto Malign ARA archive v1";
+    static constexpr const char* kArchiveV2 = "Auto Malign ARA archive v2";
+
+    // The groups model -> the session state (worker thread). roles: also refill the auto leads and re-derive the vocal analysis.
+    void applyModel (bool roles)
+    {
+        std::vector<std::string> keys;
+        {
+            std::lock_guard<std::mutex> g (statusLock);
+            sm::syncModel (model, araTracks, LiveSetLink::get().copy().get());
+            for (auto& t : araTracks) keys.push_back (t.key);
+            if (keys.size() != studio.state.tracks.size()) return;   // the session is being rebuilt: the next sync applies it
+            model.applyTo (studio.state, keys);
+        }
+        if (roles && studio.length() > 0 && studio.learned.size() == studio.state.tracks.size()) studio.applyRoles();
+        AM_LOG (Info) << "groups applied:\n" << studio.summary();
+    }
+    // Documents/Auto Malign/ARA/groups.json (the model) + groups.txt (what the session uses), for tests and support.
+    void writeGroupsFiles()
+    {
+        std::string json; std::vector<sm::AraTrack> ara; sm::GroupsModel m;
+        { std::lock_guard<std::mutex> g (statusLock); json = model.toJson(); ara = araTracks; m = model; }
+        logDir().getChildFile ("groups.json").replaceWithText (String::fromUTF8 (json.c_str()));
+        const auto live = LiveSetLink::get().copy();
+        const auto B = sm::buildGraph (m, ara, LiveSetLink::get().alive() ? live.get() : nullptr);
+        String t; t << "Auto Malign ARA " << kVersion << " groups (" << Time::getCurrentTime().toString (true, true) << ")\n"
+                    << "Process on solo: " << (m.global.processOnSolo ? "ON" : "OFF") << ", default level " << m.global.defaultLevelMode << ", lookahead " << m.global.lookahead << "\n\nClip groups (L1)\n";
+        const auto& S = studio.state;
+        for (auto& r : B.l1)
+        {
+            t << String::repeatedString ("  ", r.depth);
+            if (r.kind == "header") { t << "(no group)\n"; continue; }
+            if (r.kind == "l1group") { auto* gc = m.group (r.group); t << "[group] " << (gc ? gc->name : "?") << "  level " << (gc ? gc->levelMode : 0) << "  correct " << (gc && gc->correct ? 1 : 0) << "\n"; continue; }
+            auto* c = m.findClip (r.key); if (! c) continue;
+            t << c->name << "  role " << sm::roleName (c->role);
+            if (c->role == st::TrackState::Double)
+            {
+                const int ix = r.ara >= 0 && (size_t) r.ara < S.tracks.size() ? S.tracks[(size_t) r.ara].ref : -1;
+                const String lead = ix >= 0 && (size_t) ix < S.tracks.size() ? String (S.tracks[(size_t) ix].name) : String ("none");
+                t << "  lead " << (c->ref.empty() ? "auto -> " + lead : lead);
+            }
+            t << "  correct " << (c->correct ? 1 : 0) << "\n";
+        }
+        t << "\nLive routing (L2 / L3, engine: Part B)" << (B.linked ? "" : " - Live link not connected: flat list") << "\n";
+        for (auto& r : B.l2)
+        {
+            auto* n = m.findNode (r.key);
+            t << String::repeatedString ("  ", r.depth) << (r.node >= 0 ? String (B.g[r.node].name) : String()) << " [" << r.kind << "]";
+            if (n) t << "  correct " << (n->correct ? 1 : 0) << "  L/R " << (n->repair ? 1 : 0) << "  level " << n->levelMode;
+            if (r.node >= 0 && B.g[r.node].ref >= 0) t << "  ref " << B.g[B.g[r.node].ref].name;
+            if (r.nc) t << "  NOT COMPENSATED by Live";
+            if (! r.note.empty()) t << "  (" << r.note << ")";
+            t << "\n";
+        }
+        logDir().getChildFile ("groups.txt").replaceWithText (t);
+    }
 
     // Live's tempo map and key (ARA musical context) -> hostBpm/hostKey. True when they changed.
     bool readMusicalContext (ARADocument* doc)
@@ -828,8 +918,8 @@ private:
                 st::TrackState ts;
                 const auto old = std::find (cur.keys.begin(), cur.keys.end(), tracks[i]->key);
                 if (old != cur.keys.end() && (size_t) (old - cur.keys.begin()) < studio.state.tracks.size()) ts = studio.state.tracks[(size_t) (old - cur.keys.begin())];
-                else ts.role = st::Studio::roleFromName (tracks[i]->name);   // a tag, or Other: never guessed
-                ts.ref = -1;   // indices changed: each double is attached to its lead again
+                else ts.role = st::Studio::roleFromName (tracks[i]->name);   // replaced by the groups model (applyModel)
+                ts.ref = -1;   // indices changed: the groups model sets the leads again (applyModel)
                 ts.name = tracks[i]->name; ts.path = tracks[i]->regions.front().sourceId;
                 states.push_back (ts);
             }
@@ -839,6 +929,12 @@ private:
                 std::unique_ptr<st::ProjectState> r; { std::lock_guard<std::mutex> g (statusLock); r = std::move (restored); }
                 if (r != nullptr) { auto keep = studio.state.tracks; studio.state = *r; studio.state.tracks = std::move (keep); studio.history.clear(); AM_LOG (Info) << "settings from the Live set applied"; }
             }
+            {   // 4.3: the clips' identities for the groups model (the audio source's persistent ID survives reopening)
+                std::vector<sm::AraTrack> ara;
+                for (auto* t : tracks) ara.push_back ({ sm::GroupsModel::clipKey (t->regions.front().sourceId), t->name, t->name, t->order });
+                std::lock_guard<std::mutex> g (statusLock); araTracks = std::move (ara);
+            }
+            applyModel (false);   // roles, leads, groups before learning (learnMissing fills the auto leads)
             std::vector<bool> hit (tracks.size(), false);
             for (size_t i = 0; i < tracks.size(); ++i)
             {
@@ -873,6 +969,7 @@ private:
         }
         cur = std::move (nx);
         publish (L, structural ? (force ? "re-learned all" : "rebuilt") : "updated", Time::getMillisecondCounterHiRes() - t0);
+        if (structural) writeGroupsFiles();
     }
 
     void setProgress (const String& p) { std::lock_guard<std::mutex> g (statusLock); progress = p; status = header() + "  |  " + p + "\n" + renderInfo + "\n" + table; }
@@ -897,7 +994,11 @@ private:
               << String ((int) std::lround (100 * l.activeShare())).paddedLeft (' ', 3) << "% active  " << cur.how[i] << "\n";
         }
         AM_LOG (Info) << "sync: " << what << " in " << (int) ms << " ms";
+        std::vector<String> cs;
+        for (size_t i = 0; i < cur.keys.size(); ++i)
+            cs.push_back (! cur.ready[i] ? String ("waiting for audio") : i < studio.learned.size() && studio.learned[i].activeShare() <= 0 ? String ("silent") : String ("active (") + cur.how[i] + ")");
         std::lock_guard<std::mutex> g (statusLock);
+        clipStatus = std::move (cs);
         table = t; progress = what + (ms > 0 ? " in " + String ((int) ms) + " ms" : String());
         status = header() + "  |  " + progress + "\n" + renderInfo + "\n" + table;
     }
@@ -914,6 +1015,9 @@ private:
     std::mutex layoutLock, statusLock;
     String status = header() + "  |  waiting for clips", progress, table, renderInfo, lastMusical;
     st::ProjectState mirror;                          // the settings, for the editor and the archive (statusLock)
+    sm::GroupsModel model;                            // 4.3: what the user dictates in the groups UI (statusLock)
+    std::vector<sm::AraTrack> araTracks;              // the session tracks' identities, in session order (statusLock)
+    std::vector<String> clipStatus;                   // per session track (statusLock)
     std::unique_ptr<st::ProjectState> restored;       // from the archive, applied at the next rebuild (statusLock)
     std::atomic<double> hostBpm { 0 };
     std::atomic<int> hostTonic { -1 };
@@ -1036,7 +1140,235 @@ private:
 
 //==============================================================================
 // Debug view: session status, the track table, and the live log.
-class AmEditor final : public AudioProcessorEditor, public AudioProcessorEditorARAExtension, private Timer
+//==============================================================================
+// 4.3: the groups UI. Clip groups (L1, ARA) on top, the Live routing (L2 / L3, engine: Part B) below. Every edit goes into
+// the document controller's groups model (archive v2); the rows are rebuilt from the model on the next tick.
+class GroupsPanel final : public Component, private TableListBoxModel, private Timer
+{
+public:
+    GroupsPanel()
+    {
+        soloProc.setTooltip ("OFF (default): a track soloed in Live plays dry and the session FX are left out. ON: processing stays.");
+        soloProc.onClick = [this] { const bool v = soloProc.getToggleState(); gProcessOnSolo = v; edit ([v] (sm::GroupsModel& m) { m.global.processOnSolo = v; }, false);
+                                                 AM_LOG (Info) << "Process on solo " << (v ? "ON" : "OFF"); };
+        levelItems (defLevel);
+        defLevel.onChange = [this] { const int v = levelOf (defLevel); edit ([v] (sm::GroupsModel& m) { m.global.defaultLevelMode = v; }, false); };
+        lookahead.addItem ("Low (512)", 512); lookahead.addItem ("Balanced (2048)", 2048); lookahead.addItem ("Accurate (8192)", 8192);
+        lookahead.onChange = [this] { const int v = lookahead.getSelectedId(); if (v > 0) edit ([v] (sm::GroupsModel& m) { m.global.lookahead = v; }, false); };
+        newGroup.onClick = [this] { const String nm = groupName.getText().trim(); edit ([nm] (sm::GroupsModel& m) { m.addGroup (nm.isEmpty() ? "Group " + std::to_string (m.nextGroup) : nm.toStdString()); }, true); };
+        renameGroup.onClick = [this] { const int g = selectedGroup(); const String nm = groupName.getText().trim(); if (g < 0 || nm.isEmpty()) return;
+                                       edit ([g, nm] (sm::GroupsModel& m) { if (auto* c = m.group (g)) c->name = nm.toStdString(); }, true); };
+        deleteGroup.onClick = [this] { const int g = selectedGroup(); if (g >= 0) edit ([g] (sm::GroupsModel& m) { m.removeGroup (g); }, true); };
+        groupName.setTextToShowWhenEmpty ("group name", Colours::grey);
+        for (auto* c : std::initializer_list<Component*> { &soloProc, &defLevelLabel, &defLevel, &lookLabel, &lookahead, &latency, &groupName, &newGroup, &renameGroup, &deleteGroup, &linkInfo, &table }) addAndMakeVisible (*c);
+        defLevelLabel.setText ("Default level", dontSendNotification); lookLabel.setText ("Lookahead", dontSendNotification);
+        latency.setText ("Reported latency: 0 samples (engine: Part B)", dontSendNotification);
+        table.setModel (this); table.setRowHeight (24); table.setColour (ListBox::backgroundColourId, Colour (0xff15171a));
+        auto& h = table.getHeader();
+        const char* cols[] = { "Node", "Role", "Group", "Reference", "Correct", "L/R", "Level", "Status", "Note" };
+        const int w[] = { 230, 130, 120, 160, 60, 45, 140, 150, 260 };
+        for (int i = 0; i < 9; ++i) h.addColumn (cols[i], i + 1, w[i], 40, 600, TableHeaderComponent::notSortable);
+        startTimer (400); timerCallback();
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto row = r.removeFromTop (28);
+        soloProc.setBounds (row.removeFromLeft (140)); row.removeFromLeft (8);
+        defLevelLabel.setBounds (row.removeFromLeft (90)); defLevel.setBounds (row.removeFromLeft (170)); row.removeFromLeft (8);
+        lookLabel.setBounds (row.removeFromLeft (75)); lookahead.setBounds (row.removeFromLeft (150)); row.removeFromLeft (8);
+        latency.setBounds (row);
+        r.removeFromTop (6); row = r.removeFromTop (28);
+        groupName.setBounds (row.removeFromLeft (180)); row.removeFromLeft (6);
+        for (auto* b : { &newGroup, &renameGroup, &deleteGroup }) { b->setBounds (row.removeFromLeft (130)); row.removeFromLeft (6); }
+        linkInfo.setBounds (row);
+        r.removeFromTop (6); table.setBounds (r);
+    }
+
+private:
+    struct Row { enum Type { Header, Group, Clip, Node } type = Header; int depth = 0; std::string key, kind; int group = -1, node = -1, ara = -1, nc = 0; String name, status, note; };
+
+    static void levelItems (ComboBox& c) { c.addItem ("Balance as recorded", 2); c.addItem ("Own level", 1); c.addItem ("Off", 3); }
+    static int levelOf (const ComboBox& c) { const int id = c.getSelectedId(); return id == 2 ? 1 : id == 1 ? 0 : -1; }
+    static int levelId (int mode) { return mode == 1 ? 2 : mode == 0 ? 1 : 3; }
+
+    void edit (std::function<void (sm::GroupsModel&)> fn, bool clips) { if (auto* d = registry().first()) d->editGroups (std::move (fn), clips); sig.clear(); }
+    int selectedGroup() const { const int r = table.getSelectedRow(); return r >= 0 && r < (int) rows.size() && rows[(size_t) r].type == Row::Group ? rows[(size_t) r].group : -1; }
+
+    void timerCallback() override
+    {
+        auto* d = registry().first();
+        const auto live = LiveSetLink::get().copy(); const bool linked = live != nullptr && LiveSetLink::get().alive();
+        if (d == nullptr) { if (! rows.empty() || sig.isEmpty()) { rows.clear(); sig = "none"; table.updateContent(); }
+                            linkInfo.setText ("No clips yet: put Auto Malign ARA in the ARA slot of each clip (Clip View > ARA).", dontSendNotification); return; }
+        view = d->groupsView (linked ? live.get() : nullptr);
+        B = sm::buildGraph (view.model, view.ara, linked ? live.get() : nullptr);
+        // what the rows show: the model, the clips' status, the resolved leads and the Live routing's structure (not its
+        // solo state or the Remote Script's heartbeat: those arrive many times a second and would rebuild every control)
+        String s = String (view.model.toJson()) + "|" + String ((int) linked);
+        if (linked) for (auto& n : live->nodes) { s << "|" << n.id << ":" << n.name << ":" << n.kind << ":" << n.parent << ":" << n.nc; for (auto& k : n.kids) s << "," << k; }
+        for (auto& x : view.status) s << "|" << x;
+        for (int x : view.ref) s << "|" << x;
+        linkInfo.setText (linked ? "Live link: routing from the Remote Script" : "Live link not connected: routing = a flat list of the ARA tracks", dontSendNotification);
+        if (s == sig) return;
+        if (auto* mc = ModalComponentManager::getInstance(); mc != nullptr && mc->getNumModalComponents() > 0) return;   // a dropdown is open: later
+        sig = s; ++gen;
+        soloProc.setToggleState (view.model.global.processOnSolo, dontSendNotification);
+        defLevel.setSelectedId (levelId (view.model.global.defaultLevelMode), dontSendNotification);
+        lookahead.setSelectedId (view.model.global.lookahead, dontSendNotification);
+        rebuildRows();
+        table.updateContent(); table.repaint();
+    }
+
+    void rebuildRows()
+    {
+        rows.clear();
+        rows.push_back ({ Row::Header, 0, "", "", -1, -1, -1, 0, "Clip groups (L1, ARA clips)" });
+        for (auto& r : B.l1)
+        {
+            Row x; x.depth = r.depth; x.key = r.key; x.kind = r.kind; x.group = r.group; x.node = r.node; x.ara = r.ara;
+            if (r.kind == "header") { x.type = Row::Header; x.name = "No group"; }
+            else if (r.kind == "l1group") { x.type = Row::Group; auto* g = view.model.group (r.group); x.name = g ? String (g->name) : "?";
+                int n = 0; for (auto& c : view.model.clips) if (c.group == r.group) for (auto& a : view.ara) n += a.key == c.key; x.status = String (n) + " clip(s)"; }
+            else { x.type = Row::Clip; x.name = r.ara >= 0 ? String (view.ara[(size_t) r.ara].name) : "?"; x.status = r.ara >= 0 && (size_t) r.ara < view.status.size() ? view.status[(size_t) r.ara] : String ("learning"); }
+            rows.push_back (x);
+        }
+        rows.push_back ({ Row::Header, 0, "", "", -1, -1, -1, 0, "Live routing: L2 tracks / buses / returns, L3 Main  (shown and saved; engine: Part B)" });
+        for (auto& r : B.l2)
+        {
+            Row x; x.type = Row::Node; x.depth = r.depth; x.key = r.key; x.kind = r.kind; x.node = r.node; x.ara = r.ara; x.nc = r.nc;
+            x.name = r.node >= 0 ? String (B.g[r.node].name) + "  [" + String (r.kind) + "]" : String(); x.status = "engine: Part B"; x.note = r.note;
+            if (r.nc) x.note = "WARNING: not compensated by Live" + (x.note.isEmpty() ? String() : "; " + x.note);
+            rows.push_back (x);
+        }
+    }
+
+    // ------------------------------------------------------------ TableListBoxModel
+    int getNumRows() override { return (int) rows.size(); }
+    void paintRowBackground (Graphics& g, int row, int, int, bool selected) override
+    {
+        if (row < 0 || row >= (int) rows.size()) return;
+        const auto& r = rows[(size_t) row];
+        g.fillAll (selected ? Colour (0xff2c3b52) : r.type == Row::Header ? Colour (0xff23262b) : r.type == Row::Group ? Colour (0xff1c2129) : Colour (0xff15171a));
+    }
+    void paintCell (Graphics& g, int row, int col, int w, int h, bool) override
+    {
+        if (row < 0 || row >= (int) rows.size()) return;
+        const auto& r = rows[(size_t) row];
+        g.setColour (r.nc && col == 9 ? Colour (0xffffb347) : Colours::white.withAlpha (r.type == Row::Header ? 0.95f : 0.85f));
+        g.setFont (Font (FontOptions (Font::getDefaultSansSerifFontName(), 13.0f, r.type == Row::Header || r.type == Row::Group ? Font::bold : Font::plain)));
+        String t;
+        if (col == 1) t = r.name;
+        else if (col == 8) t = r.status;
+        else if (col == 9) t = r.note;
+        else if (r.type == Row::Header && col == 2) return;
+        if (r.type == Row::Header && col == 1) { g.drawText (t, 6, 0, 2000, h, Justification::centredLeft, false); return; }
+        const int x = col == 1 ? 6 + 16 * r.depth : 4;
+        g.drawText (t, x, 0, w - x - 2, h, Justification::centredLeft, true);
+    }
+    void selectedRowsChanged (int row) override
+    {
+        if (row >= 0 && row < (int) rows.size() && rows[(size_t) row].type == Row::Group) groupName.setText (rows[(size_t) row].name, dontSendNotification);
+    }
+    Component* refreshComponentForCell (int row, int col, bool, Component* existing) override
+    {
+        // JUCE calls this on every selection change and scroll too: keep the control unless the rows were rebuilt,
+        // otherwise a click on a row would delete the dropdown under the mouse
+        const String cellSig = String (gen) + ":" + String (row) + ":" + String (col);
+        if (existing != nullptr && existing->getProperties()["cell"].toString() == cellSig) return existing;
+        delete existing;
+        auto* c = makeCell (row, col);
+        if (c != nullptr) c->getProperties().set ("cell", cellSig);
+        return c;
+    }
+    Component* makeCell (int row, int col)
+    {
+        if (row < 0 || row >= (int) rows.size() || col < 2 || col > 7) return nullptr;
+        const Row r = rows[(size_t) row];
+        if (r.type == Row::Header) return nullptr;
+        const auto& M = view.model;
+        const sm::ClipCfg* clip = r.type == Row::Clip ? M.findClip (r.key) : nullptr;
+        const sm::GroupCfg* grp = r.type == Row::Group ? M.group (r.group) : nullptr;
+        const sm::NodeCfg* node = r.type == Row::Node ? M.findNode (r.key) : nullptr;
+        const std::string key = r.key; const int gid = r.group;
+        auto combo = [] { auto* c = new ComboBox(); c->setColour (ComboBox::backgroundColourId, Colour (0xff20242a)); return c; };
+        auto toggle = [] (bool on) { auto* b = new ToggleButton(); b->setToggleState (on, dontSendNotification); return b; };
+
+        if (col == 2 && clip)   // Role
+        {
+            auto* c = combo(); const int order[] = { 1, 2, 0, 5, 3, 4 };
+            for (int ro : order) c->addItem (sm::roleName (ro), ro + 1);
+            c->setSelectedId (clip->role + 1, dontSendNotification);
+            c->onChange = [this, c, key] { const int ro = c->getSelectedId() - 1; edit ([key, ro] (sm::GroupsModel& m) { if (auto* x = m.findClip (key)) { x->role = ro; if (ro != st::TrackState::Double) x->ref.clear(); } }, true); };
+            return c;
+        }
+        if (col == 3 && clip)   // Group
+        {
+            auto* c = combo(); c->addItem ("No group", 1);
+            for (auto& g : M.groups) c->addItem (g.name, g.id + 1);
+            c->setSelectedId (clip->group >= 0 && M.group (clip->group) ? clip->group + 1 : 1, dontSendNotification);
+            c->onChange = [this, c, key] { const int g = c->getSelectedId() - 1; edit ([key, g] (sm::GroupsModel& m) { m.setClipGroup (key, g > 0 ? g : -1); }, true); };
+            return c;
+        }
+        if (col == 4 && ((clip && clip->role == st::TrackState::Double) || (node && r.kind != "main")))   // Reference (loop-safe choices only)
+        {
+            auto* c = combo(); std::vector<std::string> keys;
+            if (clip)
+            {
+                const int ix = r.ara >= 0 && (size_t) r.ara < view.ref.size() ? view.ref[(size_t) r.ara] : -1;
+                c->addItem ("auto" + (ix >= 0 && (size_t) ix < view.ara.size() ? " (" + String (view.ara[(size_t) ix].name) + ")" : String (" (no lead)")), 1);
+            }
+            else c->addItem ("none", 1);
+            for (int id : B.refChoices (r.node)) { keys.push_back (B.keyOf[(size_t) id]); c->addItem (B.g[id].name, (int) keys.size() + 1); }
+            const std::string cur = clip ? clip->ref : node ? node->ref : std::string();
+            int sel = 1; for (size_t i = 0; i < keys.size(); ++i) if (keys[i] == cur) sel = (int) i + 2;
+            c->setSelectedId (sel, dontSendNotification);
+            const bool isClip = clip != nullptr;
+            c->onChange = [this, c, key, keys, isClip] {
+                const int id = c->getSelectedId(); const std::string ref = id >= 2 && (size_t) (id - 2) < keys.size() ? keys[(size_t) (id - 2)] : std::string();
+                edit ([key, ref, isClip] (sm::GroupsModel& m) { if (isClip) { if (auto* x = m.findClip (key)) x->ref = ref; } else if (auto* n = m.findNode (key)) n->ref = ref; }, isClip); };
+            return c;
+        }
+        if (col == 5 && (clip || grp || node))   // Correct
+        {
+            auto* b = toggle (clip ? clip->correct : grp ? grp->correct : node->correct);
+            const int type = (int) r.type;
+            b->onClick = [this, b, key, gid, type] { const bool v = b->getToggleState();
+                edit ([=] (sm::GroupsModel& m) { if (type == Row::Clip) { if (auto* x = m.findClip (key)) x->correct = v; } else if (type == Row::Group) { if (auto* g = m.group (gid)) g->correct = v; }
+                                                 else if (auto* n = m.findNode (key)) n->correct = v; }, type != Row::Node); };
+            return b;
+        }
+        if (col == 6 && node)   // L/R repair
+        {
+            auto* b = toggle (node->repair);
+            b->onClick = [this, b, key] { const bool v = b->getToggleState(); edit ([key, v] (sm::GroupsModel& m) { if (auto* n = m.findNode (key)) n->repair = v; }, false); };
+            return b;
+        }
+        if (col == 7 && (grp || node))   // Level
+        {
+            auto* c = combo(); levelItems (*c); c->setSelectedId (levelId (grp ? grp->levelMode : node->levelMode), dontSendNotification);
+            const bool isGroup = grp != nullptr;
+            c->onChange = [this, c, key, gid, isGroup] { const int v = levelOf (*c);
+                edit ([=] (sm::GroupsModel& m) { if (isGroup) { if (auto* g = m.group (gid)) g->levelMode = v; } else if (auto* n = m.findNode (key)) n->levelMode = v; }, isGroup); };
+            return c;
+        }
+        return nullptr;
+    }
+
+    ToggleButton soloProc { "Process on solo" };
+    Label defLevelLabel, lookLabel, latency, linkInfo;
+    ComboBox defLevel, lookahead;
+    TextEditor groupName;
+    TextButton newGroup { "New group" }, renameGroup { "Rename group" }, deleteGroup { "Delete group" };
+    TableListBox table;
+    std::vector<Row> rows;
+    AmDocumentController::GroupsView view;
+    sm::BuiltGraph B;
+    String sig;
+    int gen = 0;   // bumped when the rows are rebuilt
+};
+
+class AmEditor final : public AudioProcessorEditor, public AudioProcessorEditorARAExtension, private Timer, private ChangeListener
 {
 public:
     explicit AmEditor (AmProcessor& p) : AudioProcessorEditor (&p), AudioProcessorEditorARAExtension (&p), proc (p)
@@ -1057,31 +1389,32 @@ public:
         bindToggle (bypass, "bypass"); bindToggle (doubles, "doublesOn"); bindToggle (pocket, "pocketOn"); bindToggle (delta, "delta");
         fxHere.onClick = [this] { proc.setSessionFx (fxHere.getToggleState()); };
         if (! proc.isAra()) addAndMakeVisible (fxHere);
-        soloProc.onClick = [this] { gProcessOnSolo = soloProc.getToggleState(); AM_LOG (Info) << "Process on solo " << (gProcessOnSolo ? "ON" : "OFF"); };
-        soloProc.setTooltip ("OFF (default): a track soloed in Live plays dry and the session FX are left out. ON: processing stays.");
-        addAndMakeVisible (soloProc);
+        tabs.addTab ("Groups", Colour (0xff23262b), -1); tabs.addTab ("Debug", Colour (0xff23262b), -1); tabs.addChangeListener (this); addAndMakeVisible (tabs); addChildComponent (groups);
         relearn.onClick   = [] { if (auto* d = registry().first()) d->relearnAll(); };
         openCache.onClick = [] { cacheDir().revealToUser(); };
         openLog.onClick   = [] { logDir().getChildFile ("ara-log.txt").startAsProcess(); };
         copyLog.onClick   = [] { SystemClipboard::copyTextToClipboard (String (st::Log::get().all())); };
         setResizable (true, false);
-        setSize (980, 560);
+        setSize (1240, 640);
         startTimer (400);
         timerCallback();
+        showTab();
     }
+    ~AmEditor() override { tabs.removeChangeListener (this); }
 
     void paint (Graphics& g) override { g.fillAll (Colour (0xff15171a)); }
     void resized() override
     {
         auto r = getLocalBounds().reduced (8);
+        tabs.setBounds (r.removeFromTop (28)); r.removeFromTop (6);
+        groups.setBounds (r);
         auto top = r.removeFromTop (28);
         for (auto* b : { &relearn, &openCache, &openLog, &copyLog }) { b->setBounds (top.removeFromLeft (140)); top.removeFromLeft (6); }
         r.removeFromTop (6);
         auto row = r.removeFromTop (28);
         presetBox.setBounds (row.removeFromLeft (260)); row.removeFromLeft (10);
         for (auto* b : { &bypass, &doubles, &pocket, &delta }) { b->setBounds (row.removeFromLeft (b == &delta ? 170 : 110)); row.removeFromLeft (4); }
-        fxHere.setBounds (row.removeFromLeft (300)); row.removeFromLeft (4);
-        soloProc.setBounds (row.removeFromLeft (150));
+        fxHere.setBounds (row.removeFromLeft (300));
         r.removeFromTop (6);
         table.setBounds (r.removeFromTop (r.getHeight() * 2 / 5));
         r.removeFromTop (6);
@@ -1089,6 +1422,14 @@ public:
     }
 
 private:
+    void changeListenerCallback (ChangeBroadcaster*) override { showTab(); }
+    void showTab()
+    {
+        const bool g = tabs.getCurrentTabIndex() == 0;
+        groups.setVisible (g);
+        for (auto* c : std::initializer_list<Component*> { &table, &logView, &relearn, &openCache, &openLog, &copyLog, &presetBox, &bypass, &doubles, &pocket, &delta }) c->setVisible (! g);
+        fxHere.setVisible (! g && ! proc.isAra());
+    }
     void timerCallback() override
     {
         auto* d = registry().first();
@@ -1106,7 +1447,6 @@ private:
             delta.setToggleState (gDelta.load(), dontSendNotification);
         }
         fxHere.setToggleState (proc.sessionFx(), dontSendNotification);
-        soloProc.setToggleState (gProcessOnSolo.load(), dontSendNotification);
         fxHere.setButtonText ("Play session FX here (Main track)" + String (gFxPlayers.load() > 1 ? "  [" + String (gFxPlayers.load()) + " devices on!]" : String()));
         std::vector<std::string> lines;
         serial = st::Log::get().since (serial, lines);
@@ -1123,8 +1463,9 @@ private:
     TextEditor table, logView;
     TextButton relearn { "Re-learn all" }, openCache { "Open cache folder" }, openLog { "Open log file" }, copyLog { "Copy log" };
     ComboBox presetBox;
-    ToggleButton bypass { "Bypass (A/B)" }, doubles { "Doubles" }, pocket { "Pocket" }, delta { "Listen: changes only" }, fxHere { "Play session FX here (Main track)" },
-                 soloProc { "Process on solo" };
+    ToggleButton bypass { "Bypass (A/B)" }, doubles { "Doubles" }, pocket { "Pocket" }, delta { "Listen: changes only" }, fxHere { "Play session FX here (Main track)" };
+    TabbedButtonBar tabs { TabbedButtonBar::TabsAtTop };
+    GroupsPanel groups;
     String shownStatus;
     long serial = 0;
 };

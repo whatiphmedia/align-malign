@@ -1,0 +1,52 @@
+{
+  "title": "Milestone 4.3: Cannonball set rebuilt from the groups UI alone; save/reopen restores it",
+  "min_script": "4.2.0",
+  "steps": [
+    {"prompt": "Live 13 started fresh, File > New Live Set open (empty), 44.1 kHz, buffer 512. The new build's Auto Malign ARA is installed. Settings > Link, Tempo & MIDI > Control Surface = AutoMalign.", "label": "fresh Live, new set, Control Surface = AutoMalign, new ARA build"},
+    {"input": "lead", "type": "file", "text": "The Cannonball LEAD vocal stem (L:\\KracK_Killter\\cannon phase 4-6), drag it here"},
+    {"input": "double", "type": "file", "text": "The Cannonball DOUBLE stem (same folder), drag it here"},
+    {"input": "harmony", "type": "file", "text": "The Cannonball HARMONY stem (same folder), drag it here"},
+    {"input": "fx", "type": "file", "text": "The Cannonball printed REVERB stem (same folder), drag it here"},
+    {"input": "beat", "type": "file", "text": "The Cannonball BEAT stem (same folder), drag it here"},
+
+    {"section": "Build the set with deliberately UNTAGGED names: Vox 1-3 in group Vocals, Vox FX, Beat, Return A"},
+    {"cmd": "set.clear", "confirm": "This deletes every track in the OPEN set (it refuses a set with clips). Continue?", "required": true},
+    {"cmd": "track.rename", "args": {"track": 0, "name": "Vox 1"}, "required": true},
+    {"cmd": "set.new_tracks", "args": {"tracks": [{"type": "audio", "name": "Vox 2"}, {"type": "audio", "name": "Vox 3"}, {"type": "audio", "name": "Vox FX"}, {"type": "audio", "name": "Beat"}, {"type": "return", "name": "Return A"}]}, "required": true},
+    {"cmd": "song.tempo", "args": {"bpm": 120}},
+    {"cmd": "clip.load_audio", "args": {"track": "Vox 1", "path": "${lead}", "beat": 0}, "fallback_prompt": "Drag ${lead} onto track Vox 1 at bar 1."},
+    {"cmd": "clip.load_audio", "args": {"track": "Vox 2", "path": "${double}", "beat": 0}, "fallback_prompt": "Drag ${double} onto track Vox 2 at bar 1."},
+    {"cmd": "clip.load_audio", "args": {"track": "Vox 3", "path": "${harmony}", "beat": 0}, "fallback_prompt": "Drag ${harmony} onto track Vox 3 at bar 1."},
+    {"cmd": "clip.load_audio", "args": {"track": "Vox FX", "path": "${fx}", "beat": 0}, "fallback_prompt": "Drag ${fx} onto track Vox FX at bar 1."},
+    {"cmd": "clip.load_audio", "args": {"track": "Beat", "path": "${beat}", "beat": 0}, "fallback_prompt": "Drag ${beat} onto track Beat at bar 1."},
+    {"cmd": "track.group", "args": {"tracks": ["Vox 1", "Vox 2", "Vox 3"], "name": "Vocals"}, "fallback_prompt": "Click track Vox 1, Shift+click track Vox 3, press Ctrl+G (the runner names the group)."},
+    {"cmd": "track.rename", "args": {"track": {"group_of": "Vox 1"}, "name": "Vocals"}},
+    {"cmd": "track.send", "args": {"track": "Vox 1", "send": "Return A", "value": 0.5}},
+    {"cmd": "device.load", "label": "Main: Auto Malign ARA (track device)", "args": {"track": "Main", "name": "Auto Malign ARA"}, "required": true},
+    {"prompt": "Clip ARA (not the track device): click each of the five clips (Vox 1, Vox 2, Vox 3, Vox FX, Beat) > Clip View > ARA slot > Auto Malign ARA.", "label": "ARA slot on all five clips"},
+    {"wait": 3},
+    {"snapshot": "set built"},
+    {"cmd": "graph.state", "label": "Remote Script graph after building (Vocals group, Return A, Main)", "show": true},
+
+    {"section": "Action: dictate everything in the groups UI (nothing is tagged in the names)"},
+    {"prompt": "Action: in the Auto Malign ARA window on the Main track, Groups tab: set Vox 1 = Lead.", "label": "Action: Vox 1 = Lead"},
+    {"prompt": "Action: in the Auto Malign ARA window on the Main track, Groups tab: set Vox 2 = Double with Lead = Vox 1.", "label": "Action: Vox 2 = Double, Lead = Vox 1"},
+    {"prompt": "Action: in the Auto Malign ARA window on the Main track, Groups tab: set Vox 3 = Harmony / other.", "label": "Action: Vox 3 = Harmony / other"},
+    {"prompt": "Action: in the Auto Malign ARA window on the Main track, Groups tab: set Vox FX = Printed FX. Make sure all four (Vox 1, Vox 2, Vox 3, Vox FX) are in the group 'Vocal group', then rename that group to 'Vocals' with the Rename button.", "label": "Action: Vox FX = Printed FX; four clips in 'Vocal group', renamed Vocals"},
+    {"prompt": "Action: in the Auto Malign ARA window on the Main track, Groups tab: set Beat = Beat with no group.", "label": "Action: Beat = Beat, no group"},
+    {"prompt": "Action: in the Auto Malign ARA window on the Main track, Groups tab, routing section: set Return A L/R repair OFF and set Beat's reference = Vocals. Untick nothing else.", "label": "Action: Return A repair OFF, Beat ref = Vocals"},
+    {"wait": 3},
+    {"collect": "${DOCS}/Auto Malign/ARA/groups.json", "label": "after UI: groups.json"},
+    {"collect": "${DOCS}/Auto Malign/ARA/groups.txt", "label": "after UI: groups.txt"},
+
+    {"section": "Save, reopen, check it came back"},
+    {"prompt": "Save the set: Ctrl+S, name it 'AM 4.3 groups'. Then File > Open Recent > the same set (reopen). Open the Auto Malign ARA window on the Main track again and wait until the status shows a 'render v' line.", "label": "save as 'AM 4.3 groups', reopen via Open Recent, Main window, 'render v' line"},
+    {"wait": 3},
+    {"collect": "${DOCS}/Auto Malign/ARA/groups.json", "label": "after reopen: groups.json"},
+    {"collect": "${DOCS}/Auto Malign/ARA/groups.txt", "label": "after reopen: groups.txt"},
+    {"prompt": "Roles, groups and settings shown after reopen match what you set? (yes/no + notes)", "label": "verdict: roles, groups and settings restored after reopen"},
+
+    {"section": "Collect"},
+    {"collect": "${DOCS}/Auto Malign/ARA/ara-log.txt", "label": "ara-log.txt (last part)", "max_chars": 8000}
+  ]
+}
