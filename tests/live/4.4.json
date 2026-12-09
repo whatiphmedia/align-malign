@@ -1,86 +1,527 @@
 {
-  "title": "Milestone 4.4: Part A on the full Cannonball 3 session (7 stems, 144 BPM): groups UI, references, solo, edits, save/reopen",
-  "min_script": "4.2.0",
-  "steps": [
-    {"prompt": "Live 13 started fresh, File > New Live Set open (empty), 44.1 kHz, buffer 512. Auto Malign ARA 0.3.1 (or newer) installed. Settings > Link, Tempo & MIDI > Control Surface = AutoMalign.", "label": "fresh Live, new set, buffer 512, Control Surface = AutoMalign"},
-    {"input": "lead", "type": "file", "text": "Cannonball LEAD VOCAL stem (L:\\KracK_Killter\\cannon phase 4-6), drag it here"},
-    {"input": "dbl_l", "type": "file", "text": "Cannonball DOUBLE LEFT stem (same folder), drag it here"},
-    {"input": "dbl_r", "type": "file", "text": "Cannonball DOUBLE RIGHT stem (same folder), drag it here"},
-    {"input": "harm", "type": "file", "text": "Cannonball HARMONY stem (same folder), drag it here"},
-    {"input": "verb", "type": "file", "text": "Cannonball RENDERED REVERB stem (same folder), drag it here"},
-    {"input": "dly", "type": "file", "text": "Cannonball RENDERED DELAY stem (same folder), drag it here"},
-    {"input": "beat", "type": "file", "text": "Cannonball BEAT MELODY stem (same folder), drag it here"},
-
-    {"section": "A. Build: Lead, Dbl L, Dbl R, Harm in group Vocals; Verb, Dly, Beat; Return A (Lead send) and Return B (A->B send = nc case)"},
-    {"cmd": "set.clear", "confirm": "This deletes every track in the OPEN set (it refuses a set with clips). Continue?", "required": true},
-    {"cmd": "track.rename", "args": {"track": 0, "name": "Lead"}, "required": true},
-    {"cmd": "set.new_tracks", "args": {"tracks": [{"type": "audio", "name": "Dbl L"}, {"type": "audio", "name": "Dbl R"}, {"type": "audio", "name": "Harm"}, {"type": "audio", "name": "Verb"}, {"type": "audio", "name": "Dly"}, {"type": "audio", "name": "Beat"}, {"type": "return", "name": "Return A"}, {"type": "return", "name": "Return B"}]}, "required": true},
-    {"cmd": "song.tempo", "args": {"bpm": 144}},
-    {"cmd": "clip.load_audio", "args": {"track": "Lead", "path": "${lead}", "beat": 0}, "fallback_prompt": "Drag ${lead} onto track Lead at bar 1."},
-    {"cmd": "clip.load_audio", "args": {"track": "Dbl L", "path": "${dbl_l}", "beat": 0}, "fallback_prompt": "Drag ${dbl_l} onto track Dbl L at bar 1."},
-    {"cmd": "clip.load_audio", "args": {"track": "Dbl R", "path": "${dbl_r}", "beat": 0}, "fallback_prompt": "Drag ${dbl_r} onto track Dbl R at bar 1."},
-    {"cmd": "clip.load_audio", "args": {"track": "Harm", "path": "${harm}", "beat": 0}, "fallback_prompt": "Drag ${harm} onto track Harm at bar 1."},
-    {"cmd": "clip.load_audio", "args": {"track": "Verb", "path": "${verb}", "beat": 0}, "fallback_prompt": "Drag ${verb} onto track Verb at bar 1."},
-    {"cmd": "clip.load_audio", "args": {"track": "Dly", "path": "${dly}", "beat": 0}, "fallback_prompt": "Drag ${dly} onto track Dly at bar 1."},
-    {"cmd": "clip.load_audio", "args": {"track": "Beat", "path": "${beat}", "beat": 0}, "fallback_prompt": "Drag ${beat} onto track Beat at bar 1."},
-    {"cmd": "track.group", "args": {"tracks": ["Lead", "Dbl L", "Dbl R", "Harm"], "name": "Vocals"}, "fallback_prompt": "Click track Lead, Shift+click track Harm (all four highlighted: Lead, Dbl L, Dbl R, Harm), press Ctrl+G."},
-    {"cmd": "track.rename", "args": {"track": {"group_of": "Lead"}, "name": "Vocals"}},
-    {"cmd": "track.send", "args": {"track": "Lead", "send": "Return A", "value": 0.5}},
-    {"cmd": "track.send", "args": {"track": "Return A", "send": "Return B", "value": 0.5}},
-    {"cmd": "device.load", "label": "Main: Auto Malign ARA (track device)", "args": {"track": "Main", "name": "Auto Malign ARA"}, "required": true},
-    {"prompt": "Clip ARA: click each of the SEVEN clips (Lead, Dbl L, Dbl R, Harm, Verb, Dly, Beat) > Clip View > ARA slot > Auto Malign ARA.", "label": "ARA slot on all seven clips"},
-    {"wait": 3},
-    {"snapshot": "set built"},
-    {"cmd": "graph.state", "label": "graph after building (Vocals = 4 tracks; Return A nc expected: it sends to Return B)", "show": true},
-
-    {"section": "B. Groups UI (Main track > Auto Malign ARA window > Groups tab)"},
-    {"prompt": "Set roles: Lead = Lead. Dbl L = Double, Lead = auto. Dbl R = Double, Lead = Lead (picked). Harm = Harmony / other. Verb = Printed FX. Dly = Printed FX. Beat = Beat.", "label": "Action: roles (Dbl L auto lead, Dbl R picked lead)"},
-    {"prompt": "Groups: all six vocal clips (Lead, Dbl L, Dbl R, Harm, Verb, Dly) in one group renamed 'Vocals' (Rename button), level = balance as recorded. New group 'Beat' with Beat in it, level = own level.", "label": "Action: L1 groups Vocals (balance) + Beat (own level)"},
-    {"prompt": "Routing section: Return A reference = Lead. Then open Lead's reference list and Vocals' reference list and note what each offers (expected: Lead never offers Vocals or Return A; Vocals never offers its own members).", "label": "Action: Return A ref = Lead; inspect reference lists"},
-    {"prompt": "Reference lists offered only sensible (loop-safe) choices, and Return A shows the 'not compensated' (nc) note? Dropdowns usable on first click? (yes/no + what Lead and Vocals offered)", "label": "verdict: reference lists, nc note, dropdowns"},
-    {"wait": 3},
-    {"collect": "${DOCS}/Auto Malign/ARA/groups.txt", "label": "after UI: groups.txt"},
-    {"cmd": "graph.state", "label": "graph after UI", "show": true},
-
-    {"section": "C. Listen: processed mix"},
-    {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
-    {"prompt": "Processed full mix: sounds as in 0.1.7 (centre-forward, clear sides, no clicks/dropouts)? (yes/no + notes)", "label": "verdict: processed mix"},
-
-    {"section": "D. Solo (Process on solo OFF, the default)"},
-    {"cmd": "track.solo", "args": {"track": "Dbl L", "on": true}},
-    {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
-    {"prompt": "Dbl L soloed, Process on solo OFF: dry (unprocessed) double, no Main FX layer, no click at start? (yes/no)", "label": "verdict: solo Dbl L, OFF = dry"},
-    {"cmd": "track.solo", "args": {"track": "Dbl L", "on": false}},
-    {"cmd": "track.solo", "args": {"track": "Vocals", "on": true}},
-    {"cmd": "graph.state", "label": "graph with Vocals soloed (4 members effective solo, anySolo)", "show": true},
-    {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
-    {"prompt": "Vocals group soloed, OFF: the four vocal tracks play dry? (yes/no)", "label": "verdict: solo group Vocals, OFF = dry"},
-    {"prompt": "Groups tab: tick Process on solo ON (Vocals still soloed).", "label": "Action: Process on solo ON"},
-    {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
-    {"prompt": "Vocals soloed, ON: processed again, 10 ms fade, no glitch at the switch? (yes/no)", "label": "verdict: solo ON = processed"},
-    {"prompt": "Groups tab: untick Process on solo (back to OFF).", "label": "Action: Process on solo OFF"},
-    {"cmd": "song.unsolo_all"},
-
-    {"section": "E. Edits: rename a track, delete a group, change the buffer"},
-    {"cmd": "track.rename", "args": {"track": "Harm", "name": "Harmony"}},
-    {"prompt": "Groups tab: delete the group 'Beat' (Delete button). Beat should end up in no group.", "label": "Action: delete group Beat"},
-    {"wait": 3},
-    {"collect": "${DOCS}/Auto Malign/ARA/groups.txt", "label": "after rename Harm->Harmony + delete Beat group: groups.txt"},
-    {"prompt": "The renamed 'Harmony' row kept its role, group and settings? Beat now has no group? (yes/no)", "label": "verdict: rename + delete group"},
-    {"prompt": "Settings > Audio > Buffer Size = 128 samples. Close Settings.", "label": "buffer 128"},
-    {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
-    {"prompt": "Buffer 128: playback clean, no dropouts, same sound? Then set the buffer back to 512. (yes/no)", "label": "verdict: buffer 128, then back to 512"},
-
-    {"section": "F. Save, reopen"},
-    {"collect": "${DOCS}/Auto Malign/ARA/groups.json", "label": "before save: groups.json"},
-    {"prompt": "Ctrl+S, name it 'AM 4.4 Cannonball 3'. File > Open Recent > the same set. Open the Auto Malign ARA window on the Main track, wait for a 'render v' line.", "label": "save 'AM 4.4 Cannonball 3', reopen, 'render v' line"},
-    {"wait": 3},
-    {"collect": "${DOCS}/Auto Malign/ARA/groups.json", "label": "after reopen: groups.json"},
-    {"collect": "${DOCS}/Auto Malign/ARA/groups.txt", "label": "after reopen: groups.txt"},
-    {"cmd": "graph.state", "label": "graph after reopen", "show": true},
-
-    {"section": "G. Verdict"},
-    {"prompt": "Part A ready for the engine (Part B)? (yes/no + every issue you noticed, UI included)", "label": "verdict: ready for the engine"},
-    {"collect": "${DOCS}/Auto Malign/ARA/ara-log.txt", "label": "ara-log.txt (last part)", "max_chars": 10000}
-  ]
+ "title": "Milestone 4.4: Part A on the full Cannonball 3 session (7 stems, 144 BPM), unattended: UI edits via the 0.3.2 test hook; listening in 4.4-listen",
+ "min_script": "4.2.0",
+ "steps": [
+  {
+   "prompt": "Live 13 started fresh, File > New Live Set open (empty), 44.1 kHz, buffer 512. Auto Malign ARA 0.3.2 (or newer) installed. Settings > Link, Tempo & MIDI > Control Surface = AutoMalign.",
+   "label": "fresh Live, new set, buffer 512, Control Surface = AutoMalign"
+  },
+  {
+   "input": "lead",
+   "type": "file",
+   "text": "Cannonball LEAD VOCAL stem (L:\\KracK_Killter\\cannon phase 4-6), drag it here"
+  },
+  {
+   "input": "dbl_l",
+   "type": "file",
+   "text": "Cannonball DOUBLE LEFT stem (same folder), drag it here"
+  },
+  {
+   "input": "dbl_r",
+   "type": "file",
+   "text": "Cannonball DOUBLE RIGHT stem (same folder), drag it here"
+  },
+  {
+   "input": "harm",
+   "type": "file",
+   "text": "Cannonball HARMONY stem (same folder), drag it here"
+  },
+  {
+   "input": "verb",
+   "type": "file",
+   "text": "Cannonball RENDERED REVERB stem (same folder), drag it here"
+  },
+  {
+   "input": "dly",
+   "type": "file",
+   "text": "Cannonball RENDERED DELAY stem (same folder), drag it here"
+  },
+  {
+   "input": "beat",
+   "type": "file",
+   "text": "Cannonball BEAT MELODY stem (same folder), drag it here"
+  },
+  {
+   "section": "A. Build: Lead, Dbl L, Dbl R, Harm in group Vocals; Verb, Dly, Beat; Return A (Lead send) and Return B (A->B send = nc case)"
+  },
+  {
+   "cmd": "set.clear",
+   "confirm": "This deletes every track in the OPEN set (it refuses a set with clips). Continue?",
+   "required": true
+  },
+  {
+   "cmd": "track.rename",
+   "args": {
+    "track": 0,
+    "name": "Lead"
+   },
+   "required": true
+  },
+  {
+   "cmd": "set.new_tracks",
+   "args": {
+    "tracks": [
+     {
+      "type": "audio",
+      "name": "Dbl L"
+     },
+     {
+      "type": "audio",
+      "name": "Dbl R"
+     },
+     {
+      "type": "audio",
+      "name": "Harm"
+     },
+     {
+      "type": "audio",
+      "name": "Verb"
+     },
+     {
+      "type": "audio",
+      "name": "Dly"
+     },
+     {
+      "type": "audio",
+      "name": "Beat"
+     },
+     {
+      "type": "return",
+      "name": "Return A"
+     },
+     {
+      "type": "return",
+      "name": "Return B"
+     }
+    ]
+   },
+   "required": true
+  },
+  {
+   "cmd": "song.tempo",
+   "args": {
+    "bpm": 144
+   }
+  },
+  {
+   "cmd": "clip.load_audio",
+   "args": {
+    "track": "Lead",
+    "path": "${lead}",
+    "beat": 0
+   },
+   "fallback_prompt": "Drag ${lead} onto track Lead at bar 1."
+  },
+  {
+   "cmd": "clip.load_audio",
+   "args": {
+    "track": "Dbl L",
+    "path": "${dbl_l}",
+    "beat": 0
+   },
+   "fallback_prompt": "Drag ${dbl_l} onto track Dbl L at bar 1."
+  },
+  {
+   "cmd": "clip.load_audio",
+   "args": {
+    "track": "Dbl R",
+    "path": "${dbl_r}",
+    "beat": 0
+   },
+   "fallback_prompt": "Drag ${dbl_r} onto track Dbl R at bar 1."
+  },
+  {
+   "cmd": "clip.load_audio",
+   "args": {
+    "track": "Harm",
+    "path": "${harm}",
+    "beat": 0
+   },
+   "fallback_prompt": "Drag ${harm} onto track Harm at bar 1."
+  },
+  {
+   "cmd": "clip.load_audio",
+   "args": {
+    "track": "Verb",
+    "path": "${verb}",
+    "beat": 0
+   },
+   "fallback_prompt": "Drag ${verb} onto track Verb at bar 1."
+  },
+  {
+   "cmd": "clip.load_audio",
+   "args": {
+    "track": "Dly",
+    "path": "${dly}",
+    "beat": 0
+   },
+   "fallback_prompt": "Drag ${dly} onto track Dly at bar 1."
+  },
+  {
+   "cmd": "clip.load_audio",
+   "args": {
+    "track": "Beat",
+    "path": "${beat}",
+    "beat": 0
+   },
+   "fallback_prompt": "Drag ${beat} onto track Beat at bar 1."
+  },
+  {
+   "cmd": "track.group",
+   "args": {
+    "tracks": [
+     "Lead",
+     "Dbl L",
+     "Dbl R",
+     "Harm"
+    ],
+    "name": "Vocals"
+   },
+   "fallback_prompt": "Click track Lead, Shift+click track Harm (all four highlighted: Lead, Dbl L, Dbl R, Harm), press Ctrl+G."
+  },
+  {
+   "cmd": "track.rename",
+   "args": {
+    "track": {
+     "group_of": "Lead"
+    },
+    "name": "Vocals"
+   }
+  },
+  {
+   "cmd": "track.send",
+   "args": {
+    "track": "Lead",
+    "send": "Return A",
+    "value": 0.5
+   }
+  },
+  {
+   "cmd": "track.send",
+   "args": {
+    "track": "Return A",
+    "send": "Return B",
+    "value": 0.5
+   }
+  },
+  {
+   "cmd": "device.load",
+   "label": "Main: Auto Malign ARA (track device)",
+   "args": {
+    "track": "Main",
+    "name": "Auto Malign ARA"
+   },
+   "required": true
+  },
+  {
+   "prompt": "Clip ARA: click each of the SEVEN clips (Lead, Dbl L, Dbl R, Harm, Verb, Dly, Beat) > Clip View > ARA slot > Auto Malign ARA.",
+   "label": "ARA slot on all seven clips"
+  },
+  {
+   "wait": 3
+  },
+  {
+   "snapshot": "set built"
+  },
+  {
+   "cmd": "graph.state",
+   "label": "graph after building (Vocals = 4 tracks; Return A nc expected: it sends to Return B)",
+   "show": true
+  },
+  {
+   "section": "B. Groups model via the test hook (same edits as the UI)"
+  },
+  {
+   "ara": [
+    {
+     "op": "role",
+     "clip": "Lead",
+     "role": "Lead"
+    },
+    {
+     "op": "role",
+     "clip": "Dbl L",
+     "role": "Double"
+    },
+    {
+     "op": "lead",
+     "clip": "Dbl L",
+     "lead": ""
+    },
+    {
+     "op": "role",
+     "clip": "Dbl R",
+     "role": "Double"
+    },
+    {
+     "op": "role",
+     "clip": "Harm",
+     "role": "Harmony"
+    },
+    {
+     "op": "role",
+     "clip": "Verb",
+     "role": "Printed FX"
+    },
+    {
+     "op": "role",
+     "clip": "Dly",
+     "role": "Printed FX"
+    },
+    {
+     "op": "role",
+     "clip": "Beat",
+     "role": "Beat"
+    }
+   ],
+   "label": "roles (Dbl L auto lead)"
+  },
+  {
+   "ara": [
+    {
+     "op": "group.rename",
+     "from": "Vocal group",
+     "to": "Vocals"
+    },
+    {
+     "op": "clip.group",
+     "clip": "Lead",
+     "group": "Vocals"
+    },
+    {
+     "op": "clip.group",
+     "clip": "Dbl L",
+     "group": "Vocals"
+    },
+    {
+     "op": "clip.group",
+     "clip": "Dbl R",
+     "group": "Vocals"
+    },
+    {
+     "op": "clip.group",
+     "clip": "Harm",
+     "group": "Vocals"
+    },
+    {
+     "op": "clip.group",
+     "clip": "Verb",
+     "group": "Vocals"
+    },
+    {
+     "op": "clip.group",
+     "clip": "Dly",
+     "group": "Vocals"
+    },
+    {
+     "op": "lead",
+     "clip": "Dbl R",
+     "lead": "Lead"
+    },
+    {
+     "op": "group.level",
+     "group": "Vocals",
+     "level": "balance"
+    },
+    {
+     "op": "group.new",
+     "name": "Beat"
+    },
+    {
+     "op": "clip.group",
+     "clip": "Beat",
+     "group": "Beat"
+    },
+    {
+     "op": "group.level",
+     "group": "Beat",
+     "level": "own"
+    }
+   ],
+   "label": "L1 groups Vocals (balance, Dbl R lead = Lead picked) + Beat (own level)"
+  },
+  {
+   "ara": [
+    {
+     "op": "node.ref",
+     "node": "Return A",
+     "ref": "Lead"
+    }
+   ],
+   "label": "Return A ref = Lead"
+  },
+  {
+   "prompt": "Main track > Auto Malign ARA window > Groups tab: click Lead's Reference cell ONCE; the menu must open and stay open; press Esc. Screenshot it.",
+   "label": "dropdown opens on the first click (screen check)"
+  },
+  {
+   "wait": 3
+  },
+  {
+   "collect": "${DOCS}/Auto Malign/ARA/groups.txt",
+   "label": "after UI: groups.txt"
+  },
+  {
+   "cmd": "graph.state",
+   "label": "graph after UI",
+   "show": true
+  },
+  {
+   "section": "C. Play the processed mix (listening: 4.4-listen)"
+  },
+  {
+   "cmd": "transport.play_range",
+   "args": {
+    "start": 0,
+    "seconds": 13
+   }
+  },
+  {
+   "section": "D. Solo (Process on solo OFF, the default)"
+  },
+  {
+   "cmd": "track.solo",
+   "args": {
+    "track": "Dbl L",
+    "on": true
+   }
+  },
+  {
+   "cmd": "transport.play_range",
+   "args": {
+    "start": 0,
+    "seconds": 13
+   }
+  },
+  {
+   "cmd": "track.solo",
+   "args": {
+    "track": "Dbl L",
+    "on": false
+   }
+  },
+  {
+   "cmd": "track.solo",
+   "args": {
+    "track": "Vocals",
+    "on": true
+   }
+  },
+  {
+   "cmd": "graph.state",
+   "label": "graph with Vocals soloed (4 members effective solo, anySolo)",
+   "show": true
+  },
+  {
+   "cmd": "transport.play_range",
+   "args": {
+    "start": 0,
+    "seconds": 13
+   }
+  },
+  {
+   "ara": [
+    {
+     "op": "solo_process",
+     "on": true
+    }
+   ],
+   "label": "Process on solo ON"
+  },
+  {
+   "cmd": "transport.play_range",
+   "args": {
+    "start": 0,
+    "seconds": 13
+   }
+  },
+  {
+   "ara": [
+    {
+     "op": "solo_process",
+     "on": false
+    }
+   ],
+   "label": "Process on solo OFF"
+  },
+  {
+   "cmd": "song.unsolo_all"
+  },
+  {
+   "section": "E. Edits: rename a track, delete a group, change the buffer"
+  },
+  {
+   "cmd": "track.rename",
+   "args": {
+    "track": "Harm",
+    "name": "Harmony"
+   }
+  },
+  {
+   "ara": [
+    {
+     "op": "group.delete",
+     "name": "Beat"
+    }
+   ],
+   "label": "delete group Beat"
+  },
+  {
+   "wait": 3
+  },
+  {
+   "collect": "${DOCS}/Auto Malign/ARA/groups.txt",
+   "label": "after rename Harm->Harmony + delete Beat group: groups.txt"
+  },
+  {
+   "prompt": "Settings > Audio > Buffer Size = 128 samples. Close Settings.",
+   "label": "buffer 128"
+  },
+  {
+   "cmd": "transport.play_range",
+   "args": {
+    "start": 0,
+    "seconds": 13
+   }
+  },
+  {
+   "prompt": "Settings > Audio > Buffer Size back to 512. Close Settings.",
+   "label": "buffer back to 512"
+  },
+  {
+   "section": "F. Save, reopen"
+  },
+  {
+   "collect": "${DOCS}/Auto Malign/ARA/groups.json",
+   "label": "before save: groups.json"
+  },
+  {
+   "prompt": "Ctrl+S, name it 'AM 4.4 Cannonball 3'. File > Open Recent > the same set. Open the Auto Malign ARA window on the Main track, wait for a 'render v' line.",
+   "label": "save 'AM 4.4 Cannonball 3', reopen, 'render v' line"
+  },
+  {
+   "wait": 3
+  },
+  {
+   "collect": "${DOCS}/Auto Malign/ARA/groups.json",
+   "label": "after reopen: groups.json"
+  },
+  {
+   "collect": "${DOCS}/Auto Malign/ARA/groups.txt",
+   "label": "after reopen: groups.txt"
+  },
+  {
+   "cmd": "graph.state",
+   "label": "graph after reopen",
+   "show": true
+  },
+  {
+   "section": "G. Collect"
+  },
+  {
+   "collect": "${DOCS}/Auto Malign/ARA/ara-log.txt",
+   "label": "ara-log.txt (last part)",
+   "max_chars": 10000
+  }
+ ]
 }

@@ -47,6 +47,8 @@ def documents_dir():
 
 DOCS = documents_dir()
 OUT_ROOT = os.path.join(DOCS, "Auto Malign Tests")
+ARA_DIR = os.path.join(DOCS, "Auto Malign", "ARA")
+ARA_POLL = time.sleep  # 4.4: the plugin's test hook (test-cmd.json -> test-cmd-result.json)
 
 
 class Live(object):
@@ -162,12 +164,45 @@ class Run(object):
             self.do_input(s)
         elif "cmd" in s:
             self.do_cmd(i, s)
+        elif "ara" in s:
+            self.do_ara(i, s)
         elif "collect" in s:
             self.do_collect(s)
         elif "snapshot" in s:
             self.do_snapshot(s)
         else:
             self.note("step %d: unknown step %s" % (i, json.dumps(s)[:80]), err=True)
+
+    def do_ara(self, i, s):
+        """4.4: groups-UI edits by name through the plugin's test hook (polled once a second by the Main-track ARA instance)."""
+        label = s.get("label", "ara ops")
+        if self.dry:
+            self.note("ara: %s (dry run)" % label)
+            return
+        cmd, res = os.path.join(ARA_DIR, "test-cmd.json"), os.path.join(ARA_DIR, "test-cmd-result.json")
+        rid = int(time.time() * 1000) % 1000000000 + i
+        try:
+            if os.path.exists(res):
+                os.remove(res)
+            with open(cmd, "w", encoding="utf-8") as f:
+                json.dump({"id": rid, "ops": self.sub(s["ara"])}, f)
+        except Exception as e:
+            self.note("ara: %s -> cannot write %s: %s" % (label, cmd, e), err=True)
+            return
+        end = time.time() + float(s.get("timeout", 20))
+        while time.time() < end:
+            try:
+                with open(res, encoding="utf-8") as f:
+                    r = json.load(f)
+                if r.get("id") == rid:
+                    bad = int(r.get("fails", 0))
+                    self.note("ara: %s -> %s\n      %s" % (label, "ok" if not bad else "%d FAILED" % bad,
+                                                         r.get("log", "").strip().replace("\n", "\n      ")), err=bool(bad))
+                    return
+            except Exception:
+                pass
+            ARA_POLL(0.25)
+        self.note("ara: %s -> no answer from the plugin in %ss (Auto Malign ARA 0.3.2+ on Main, window not needed)" % (label, s.get("timeout", 20)), err=True)
 
     def do_input(self, s):
         key = s["input"]

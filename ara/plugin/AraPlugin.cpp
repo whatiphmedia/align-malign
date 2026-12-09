@@ -35,7 +35,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.3.1";
+static const char* kVersion = "0.3.2";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -623,6 +623,27 @@ private:
         if (roles && studio.length() > 0 && studio.learned.size() == studio.state.tracks.size()) studio.applyRoles();
         AM_LOG (Info) << "groups applied:\n" << studio.summary();
     }
+    // 4.4: the reference choices the UI offers for a node (tests check them from groups.txt instead of screenshots)
+    static String choices (const sm::BuiltGraph& B, int node)
+    {
+        if (node < 0) return {};
+        String c; for (int o : B.refChoices (node)) c << (c.isEmpty() ? "" : ", ") << String (B.g[o].name);
+        return "  choices: " + (c.isEmpty() ? String ("-") : c);
+    }
+    // 4.4 test hook: Documents/Auto Malign/ARA/test-cmd.json {"id": n, "ops": [...]} = UI edits by name (sm::applyTestOps);
+    // the result goes to test-cmd-result.json {"id": n, "fails": k, "log": "..."}. Lets the Live test runner work unattended.
+    void pollTestCommands()
+    {
+        const auto f = logDir().getChildFile ("test-cmd.json");
+        if (! f.existsAsFile()) return;
+        const auto text = f.loadFileAsString().toStdString(); f.deleteFile();
+        st::Json j; std::string log; int fails = 0; bool clips = false;
+        if (! st::parseJson (text, j) || ! j.get ("ops")) { log = "bad test-cmd.json\n"; fails = 1; }
+        else editGroups ([&] (sm::GroupsModel& m) { fails = sm::applyTestOps (m, *j.get ("ops"), log, clips); }, true);
+        AM_LOG (Info) << "test hook: " << (int) j.num ("id", 0) << ", " << fails << " failed";
+        logDir().getChildFile ("test-cmd-result.json").replaceWithText ("{\"id\":" + String ((int) j.num ("id", 0)) + ",\"fails\":" + String (fails)
+                                                                         + ",\"log\":\"" + String (st::jsonEscape (log)) + "\"}");
+    }
     // Documents/Auto Malign/ARA/groups.json (the model) + groups.txt (what the session uses), for tests and support.
     void writeGroupsFiles()
     {
@@ -647,7 +668,7 @@ private:
                 const String lead = ix >= 0 && (size_t) ix < S.tracks.size() ? String (S.tracks[(size_t) ix].name) : String ("none");
                 t << "  lead " << (c->ref.empty() ? "auto -> " + lead : lead);
             }
-            t << "  correct " << (c->correct ? 1 : 0) << "\n";
+            t << "  correct " << (c->correct ? 1 : 0) << choices (B, r.node) << "\n";
         }
         t << "\nLive routing (L2 / L3, engine: Part B)" << (B.linked ? "" : " - Live link not connected: flat list") << "\n";
         for (auto& r : B.l2)
@@ -658,7 +679,7 @@ private:
             if (r.node >= 0 && B.g[r.node].ref >= 0) t << "  ref " << B.g[B.g[r.node].ref].name;
             if (r.nc) t << "  NOT COMPENSATED by Live";
             if (! r.note.empty()) t << "  (" << r.note << ")";
-            t << "\n";
+            t << choices (B, r.node) << "\n";
         }
         logDir().getChildFile ("groups.txt").replaceWithText (t);
     }
@@ -795,6 +816,7 @@ private:
         // 4.2: the graph debug view; Documents/Auto Malign/ARA/live-graph.txt on every change (the test runner collects it)
         if (registry().first() == this)
         {
+            pollTestCommands();
             const auto rep = liveReport (lastDoc, 0);
             if (rep != liveText)
             {

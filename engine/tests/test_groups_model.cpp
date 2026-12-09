@@ -186,6 +186,23 @@ int main() {
         check(g.l1Tracks(gs[0]).size() == 2 && g.l1Tracks(gs[1]).size() == 1, "members follow the group ids");
     }
 
+    // 4.4 test hook: edits by name
+    {
+        GroupsModel m; m.clip("src:1", "Lead"); m.clip("src:2", "Dbl L"); m.clip("src:3", "Dbl R"); m.clip("src:4", "Beat");
+        m.node("audio", "Lead", "t0"); m.node("return", "A-Return A", "r0");
+        am::studio::Json ops; am::studio::parseJson(R"({"ops":[
+            {"op":"role","clip":"Lead","role":"Lead"},{"op":"role","clip":"Dbl L","role":"Double"},{"op":"role","clip":"Dbl R","role":"Double"},
+            {"op":"lead","clip":"Dbl R","lead":"Lead"},{"op":"group.rename","from":"Vocal group","to":"Vocals"},{"op":"group.new","name":"Beat"},
+            {"op":"role","clip":"Beat","role":"Beat"},{"op":"clip.group","clip":"Beat","group":"Beat"},{"op":"group.level","group":"Beat","level":"own"},
+            {"op":"node.ref","node":"Return A","ref":"Lead"},{"op":"solo_process","on":true},{"op":"role","clip":"Nope","role":"Lead"},{"op":"lead","clip":"Dbl L","lead":"Beat"}]})", ops);
+        std::string log; bool clips = false;
+        const int f = applyTestOps(m, *ops.get("ops"), log, clips);
+        check(f == 2 && clips, "test ops: 2 expected failures (unknown clip, lead in another group)");
+        check(m.findClip("src:3")->ref == "src:1" && m.findClip("src:2")->ref.empty(), "test ops: picked lead set, auto lead kept");
+        check(m.groups.size() == 2 && m.groups[0].name == "Vocals" && m.groups[1].levelMode == 0 && m.findClip("src:4")->group == m.groups[1].id, "test ops: rename, new group, clip.group, level");
+        check(m.findNode("live:return:A-Return A")->ref == "live:audio:Lead" && m.global.processOnSolo, "test ops: node.ref by plain return name, solo_process");
+    }
+
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

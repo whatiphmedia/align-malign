@@ -1,0 +1,29 @@
+{
+ "title": "Milestone 4.4 (morning): listening verdicts on the set 'AM 4.4 Cannonball 3' saved by the unattended run",
+ "min_script": "4.2.0",
+ "steps": [
+  {"prompt": "Live open with the set 'AM 4.4 Cannonball 3' (File > Open Recent), buffer 512, Control Surface = AutoMalign.", "label": "set 'AM 4.4 Cannonball 3' open"},
+  {"cmd": "song.unsolo_all"},
+  {"section": "Processed mix"},
+  {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
+  {"prompt": "Processed full mix: as in 0.1.7 (centre-forward, clear sides), no clicks/dropouts? Note it, then Enter.", "label": "verdict: processed mix"},
+  {"section": "Solo, Process on solo OFF"},
+  {"ara": [{"op": "solo_process", "on": false}], "label": "Process on solo OFF"},
+  {"cmd": "track.solo", "args": {"track": "Dbl L", "on": true}},
+  {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
+  {"prompt": "Dbl L soloed: dry double, no Main FX layer, no click? Note it, then Enter.", "label": "verdict: solo Dbl L = dry"},
+  {"cmd": "track.solo", "args": {"track": "Dbl L", "on": false}},
+  {"cmd": "track.solo", "args": {"track": "Vocals", "on": true}},
+  {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
+  {"prompt": "Vocals soloed: the four vocal tracks dry? Note it, then Enter.", "label": "verdict: solo Vocals = dry"},
+  {"section": "Solo, Process on solo ON"},
+  {"ara": [{"op": "solo_process", "on": true}], "label": "Process on solo ON"},
+  {"cmd": "transport.play_range", "args": {"start": 0, "seconds": 13}},
+  {"prompt": "Vocals soloed, ON: processed, no glitch? Note it, then Enter.", "label": "verdict: solo ON = processed"},
+  {"ara": [{"op": "solo_process", "on": false}], "label": "Process on solo OFF"},
+  {"cmd": "song.unsolo_all"},
+  {"section": "Your look at the Groups tab"},
+  {"prompt": "Open the Auto Malign ARA window on Main, Groups tab: rows, roles, groups, references look right? Dropdowns usable? Then tell Claude: 'ready for the engine' or the issues.", "label": "verdict: Groups tab + ready for the engine"},
+  {"collect": "${DOCS}/Auto Malign/ARA/ara-log.txt", "label": "ara-log.txt (last part)", "max_chars": 6000}
+ ]
+}

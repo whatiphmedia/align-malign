@@ -129,6 +129,45 @@ struct GroupsModel {
     }
 };
 
+// ---------------------------------------------------------------- test hook (4.4): UI edits by name, for unattended Live tests
+// ops = [{"op": "role", "clip": "Dbl L", "role": "Double"}, ...]. Ops: role, lead (clip, lead: name or "" = auto),
+// clip.group (clip, group: name or "" = none), group.new (name), group.rename (from, to), group.delete (name),
+// group.level (group, level: balance|own|off), node.ref (node, ref: name or ""), node.repair (node, on), solo_process (on).
+// Returns the number of failed ops; `log` gets one line per op. `clips` = an L1 setting changed (re-render).
+inline int applyTestOps(GroupsModel& m, const am::studio::Json& ops, std::string& log, bool& clips) {
+    using am::studio::Json; int fails = 0; clips = false;
+    auto clipBy = [&](const std::string& n) -> ClipCfg* { for (auto& c : m.clips) if (c.name == n) return &c; return nullptr; };
+    auto groupBy = [&](const std::string& n) -> GroupCfg* { for (auto& g : m.groups) if (g.name == n) return &g; return nullptr; };
+    auto nodeBy = [&](const std::string& n) -> NodeCfg* { for (auto& x : m.nodes) if (x.name == n || x.name.substr(x.name.find('-') + 1) == n) return &x; return nullptr; };
+    auto level = [](const std::string& s) { return s == "own" ? 0 : s == "off" ? -1 : 1; };
+    for (auto& o : ops.a) {
+        const std::string op = o.str("op"); std::string err;
+        if (op == "role") {
+            int r = -1; for (int i = 0; i < 6; ++i) if (o.str("role") == roleName(i) || (i == 0 && o.str("role") == "Harmony")) r = i;
+            auto* c = clipBy(o.str("clip"));
+            if (!c) err = "no clip"; else if (r < 0) err = "no role"; else { c->role = r; if (r != (int)am::studio::TrackState::Double) c->ref.clear(); clips = true; }
+        } else if (op == "lead") {
+            auto* c = clipBy(o.str("clip")); auto* l = o.str("lead").empty() ? nullptr : clipBy(o.str("lead"));
+            if (!c) err = "no clip"; else if (!o.str("lead").empty() && !l) err = "no lead clip"; else if (l && l->group != c->group) err = "lead not in the same group";
+            else { c->ref = l ? l->key : ""; clips = true; }
+        } else if (op == "clip.group") {
+            auto* c = clipBy(o.str("clip")); auto* g = o.str("group").empty() ? nullptr : groupBy(o.str("group"));
+            if (!c) err = "no clip"; else if (!o.str("group").empty() && !g) err = "no group"; else { m.setClipGroup(c->key, g ? g->id : -1); clips = true; }
+        } else if (op == "group.new") { if (groupBy(o.str("name"))) err = "exists"; else { m.addGroup(o.str("name")); clips = true; }
+        } else if (op == "group.rename") { auto* g = groupBy(o.str("from")); if (!g) err = "no group"; else { g->name = o.str("to"); clips = true; }
+        } else if (op == "group.delete") { auto* g = groupBy(o.str("name")); if (!g) err = "no group"; else { m.removeGroup(g->id); clips = true; }
+        } else if (op == "group.level") { auto* g = groupBy(o.str("group")); if (!g) err = "no group"; else { g->levelMode = level(o.str("level")); clips = true; }
+        } else if (op == "node.ref") {
+            auto* n = nodeBy(o.str("node")); auto* r = o.str("ref").empty() ? nullptr : nodeBy(o.str("ref"));
+            if (!n) err = "no node"; else if (!o.str("ref").empty() && !r) err = "no ref node"; else n->ref = r ? r->key : "";
+        } else if (op == "node.repair") { auto* n = nodeBy(o.str("node")); if (!n) err = "no node"; else n->repair = o.num("on", 1) > 0.5;
+        } else if (op == "solo_process") { m.global.processOnSolo = o.num("on", 0) > 0.5;
+        } else err = "unknown op";
+        log += op + (err.empty() ? ": ok\n" : ": FAIL " + err + "\n"); fails += !err.empty();
+    }
+    return fails;
+}
+
 // ---------------------------------------------------------------- the graph from the imported routing
 struct AraTrack { std::string key, name, rawName; int order = 0; };   // session track i (an ARA region sequence)
 

@@ -3,6 +3,7 @@
 runner. Catches plan-file and command bugs before a Live round. Usage: python tests/live/mock_live.py [plan]
 Manual prompts and inputs are answered automatically (inputs get this file's path)."""
 import builtins
+import json
 import importlib.util
 import os
 import sys
@@ -154,9 +155,24 @@ def main():
     runner_spec.loader.exec_module(runner)
     runner.OUT_ROOT = tempfile.mkdtemp()
     runner.time.sleep = lambda s: None  # skip waits
+    runner.ARA_DIR = tempfile.mkdtemp()  # 4.4: a fake plugin test hook answers every test-cmd.json
+    runner.ARA_POLL = lambda s: threading.Event().wait(0.02)
+
+    def fake_ara():
+        cmd = os.path.join(runner.ARA_DIR, "test-cmd.json")
+        while not stop:
+            try:
+                with open(cmd, encoding="utf-8") as fh:
+                    c = json.load(fh)
+                os.remove(cmd)
+                with open(os.path.join(runner.ARA_DIR, "test-cmd-result.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"id": c["id"], "fails": 0, "log": "\n".join(o["op"] + ": ok" for o in c["ops"])}, fh)
+            except Exception:
+                pass
+            threading.Event().wait(0.02)
+    threading.Thread(target=fake_ara, daemon=True).start()
     builtins.input = lambda prompt="": "y" if "[y/N]" in prompt else __file__
     plan = sys.argv[1] if len(sys.argv) > 1 else "probe4"
-    import json
     p = runner.find_plan(plan)
     with open(p, encoding="utf-8") as fh:
         data = json.load(fh)
