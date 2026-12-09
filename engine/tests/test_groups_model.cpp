@@ -203,6 +203,25 @@ int main() {
         check(m.findNode("live:return:A-Return A")->ref == "live:audio:Lead" && m.global.processOnSolo, "test ops: node.ref by plain return name, solo_process");
     }
 
+    // 4.4 Live round 1 fixes: return-to-return refs, a Lead on its auto-following Double
+    {
+        LiveSet L;
+        L.nodes = { lnode("t0", "Lead", "audio", 0, "main"), lnode("t1", "Dbl", "audio", 1, "main"), lnode("t2", "Dbl2", "audio", 2, "main"),
+                    lnode("r0", "A-Return A", "return", 0, "main", { "t0", "t1", "t2" }), lnode("r1", "B-Return B", "return", 1, "main", { "t0", "t1", "t2" }),
+                    lnode("main", "Main", "main", 0, "", { "t0", "t1", "t2", "r0", "r1" }) };
+        std::vector<AraTrack> ara = { { "k0", "Lead", "Lead", 0 }, { "k1", "Dbl", "Dbl", 65536 }, { "k2", "Dbl2", "Dbl2", 2 * 65536 } };
+        GroupsModel m; syncModel(m, ara, &L);
+        m.findClip("k0")->role = TrackState::Lead; m.findClip("k1")->role = TrackState::Double; m.findClip("k2")->role = TrackState::Double; m.findClip("k2")->ref = "k0";
+        auto B = buildGraph(m, ara, &L);
+        const int nA = B.nodeOf("live:return:A-Return A"), nBr = B.nodeOf("live:return:B-Return B"), nL = B.nodeOf("live:audio:Lead");
+        auto cA = B.refChoices(nA);
+        check(!has(cA, nBr) && has(cA, nL) && !has(B.refChoices(nBr), nA), "a return never offers another return; a track still");
+        auto cl = B.refChoices(B.clipNode[0]);
+        check(!has(cl, B.clipNode[1]) && !has(cl, B.clipNode[2]), "a Lead offers neither its auto Double nor its picked Double (both follow it)");
+        auto cl2 = B.refChoices(B.clipNode[1]);
+        check(has(cl2, B.clipNode[0]), "the auto Double still offers the Lead");
+    }
+
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

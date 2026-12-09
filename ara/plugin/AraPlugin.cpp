@@ -35,7 +35,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.3.2";
+static const char* kVersion = "0.3.3";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -991,7 +991,10 @@ private:
         }
         cur = std::move (nx);
         publish (L, structural ? (force ? "re-learned all" : "rebuilt") : "updated", Time::getMillisecondCounterHiRes() - t0);
-        if (structural) writeGroupsFiles();
+        // 4.4: a renamed track is not structural (same audio), but groups.txt must show the new name
+        String namesSig; for (auto* t : tracks) namesSig << String (t->name) << "|";
+        if (structural || namesSig != lastNamesSig) writeGroupsFiles();
+        lastNamesSig = namesSig;
     }
 
     void setProgress (const String& p) { std::lock_guard<std::mutex> g (statusLock); progress = p; status = header() + "  |  " + p + "\n" + renderInfo + "\n" + table; }
@@ -1037,6 +1040,7 @@ private:
     std::mutex layoutLock, statusLock;
     String status = header() + "  |  waiting for clips", progress, table, renderInfo, lastMusical;
     st::ProjectState mirror;                          // the settings, for the editor and the archive (statusLock)
+    String lastNamesSig;                              // 4.4: track names at the last groups-file write
     sm::GroupsModel model;                            // 4.3: what the user dictates in the groups UI (statusLock)
     std::vector<sm::AraTrack> araTracks;              // the session tracks' identities, in session order (statusLock)
     std::vector<String> clipStatus;                   // per session track (statusLock)

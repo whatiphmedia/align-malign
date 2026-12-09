@@ -185,18 +185,26 @@ struct BuiltGraph {
     std::vector<std::string> keyOf;   // per node id: the model key ("grp:<id>" for L1 groups)
     std::vector<GraphRow> l1, l2;     // UI rows: clip groups, then the Live routing (Main at the top)
     std::vector<int> clipNode;        // per ARA track: its L1 node
+    std::vector<char> autoFollower;   // per node: a Double whose lead is "auto" (4.4: it may follow any Lead of its group)
+    std::vector<char> lead;           // per node: an L1 clip with the Lead role
     bool linked = false;
     int nodeOf(const std::string& key) const { for (size_t i = 0; i < keyOf.size(); ++i) if (keyOf[i] == key) return (int)i; return -1; }
     // true if `b` sits under `a` in the routing (a bus and its own members): loop-free, but redundant as a reference
     bool under(int a, int b) const { for (int x = b, guard = 0; x >= 0 && guard < 64; x = g[x].parent, ++guard) if (g[x].parent == a) return true; return false; }
     // the nodes a node may use as its reference: same level, loop-safe, not its own members; L1: clips of the same group.
     // A return may use a track that sends to it (e.g. a reverb return aligned to the lead vocal).
+    bool isReturn(int i) const { return i >= 0 && (size_t)i < keyOf.size() && keyOf[(size_t)i].rfind("live:return:", 0) == 0; }
+    static bool flag(const std::vector<char>& v, int i) { return i >= 0 && (size_t)i < v.size() && v[(size_t)i]; }
     std::vector<int> refChoices(int node) const {
         std::vector<int> v; if (node < 0 || node >= (int)g.size()) return v; const auto& n = g[node];
         for (auto& o : g.nodes()) {
             if (o.id == node || o.level != n.level) continue;
             if (n.level == am::studio::NodeLevel::L1 && (n.track < 0 || o.track < 0 || o.parent != n.parent)) continue;
             if (n.level == am::studio::NodeLevel::L2 && o.level != am::studio::NodeLevel::L2) continue;
+            // 4.4: a return can't use another return: return-to-return sends aren't in the imported routing, so a loop can't be ruled out
+            if (n.level == am::studio::NodeLevel::L2 && isReturn(node) && isReturn(o.id)) continue;
+            // 4.4: a Lead can't use a Double with an auto lead in its group (the auto lead may resolve back to it)
+            if (n.level == am::studio::NodeLevel::L1 && flag(lead, node) && flag(autoFollower, o.id)) continue;
             if (g.canReference(node, o.id) && !under(node, o.id)) v.push_back(o.id);
         }
         return v;
@@ -239,6 +247,11 @@ inline BuiltGraph buildGraph(const GroupsModel& m, const std::vector<AraTrack>& 
         const auto* c = m.findClip(ara[i].key);
         B.clipNode[i] = add(NodeLevel::L1, ara[i].name, -1, (int)i, ara[i].key); if (c) g.at(B.clipNode[i]).set.correct = c->correct;
         B.l1.push_back({ B.clipNode[i], 1, ara[i].key, "clip", -1, (int)i });
+    }
+    B.lead.assign(g.size(), 0); B.autoFollower.assign(g.size(), 0);
+    for (size_t i = 0; i < ara.size(); ++i) if (const auto* c = m.findClip(ara[i].key); c && B.clipNode[i] >= 0) {
+        B.lead[(size_t)B.clipNode[i]] = c->role == (int)am::studio::TrackState::Lead;
+        B.autoFollower[(size_t)B.clipNode[i]] = c->role == (int)am::studio::TrackState::Double && c->ref.empty();
     }
     for (size_t i = 0; i < ara.size(); ++i) if (auto* c = m.findClip(ara[i].key); c && c->role == TrackState::Double && !c->ref.empty()) {
         const int r = B.nodeOf(c->ref); if (r >= 0 && g[r].parent == g[B.clipNode[i]].parent) g.setRef(B.clipNode[i], r);
