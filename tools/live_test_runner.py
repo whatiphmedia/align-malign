@@ -124,7 +124,7 @@ class Run(object):
     @staticmethod
     def ask_enter(text):
         print("\n>>> MANUAL STEP: %s" % text)
-        r = input("    Press Enter when done (s = skip, q = stop the run): ").strip().lower()
+        r = ask(("MANUAL STEP: %s\n" % text if UNATTENDED else "") + "    Press Enter when done (s = skip, q = stop the run): ").strip().lower()
         if r == "q":
             raise KeyboardInterrupt
         return r != "s"
@@ -144,7 +144,7 @@ class Run(object):
             except Exception:
                 print("\nLive isn't answering on port %d. Check: Live is open, and Settings > Link, Tempo & MIDI >"
                       " Control Surface = AutoMalign (if it is: set None, then AutoMalign)." % PORT)
-                if input("Enter = try again, q = quit: ").strip().lower() == "q":
+                if ask("Enter = try again, q = quit: ").strip().lower() == "q":
                     raise SystemExit(1)
 
     def step(self, i, s):
@@ -219,7 +219,7 @@ class Run(object):
             if ok_old:
                 print("    (Enter = %s)" % old)
             while True:
-                val = input("    %s: " % key).strip().strip('"').strip("'") or (old if ok_old else "")
+                val = ask("    %s: " % key).strip().strip('"').strip("'") or (old if ok_old else "")
                 if s.get("type") != "file" or os.path.isfile(val):
                     break
                 print("    file not found: %s (drag the file into this window)" % val)
@@ -237,7 +237,7 @@ class Run(object):
         cmd, args = s["cmd"], self.sub(s.get("args", {}))
         desc = s.get("label") or "%s %s" % (cmd, json.dumps(args, separators=(",", ":"))[:90])
         if s.get("confirm") and not self.dry:
-            if input("\n>>> %s [y/N]: " % s["confirm"]).strip().lower() != "y":
+            if ask("\n>>> %s [y/N]: " % s["confirm"]).strip().lower() != "y":
                 raise SystemExit("Stopped: not confirmed.")
         if self.dry:
             self.note("cmd %s" % desc)
@@ -357,6 +357,33 @@ class Run(object):
                 pass
 
 
+UNATTENDED = False
+
+
+def ask(prompt=""):
+    """input(), or with --unattended: the answer comes from <Auto Malign Tests>/go.txt (its text; empty = Enter).
+    The pending question is in waiting.txt, so a remote driver (Claude) can answer without typing into the console."""
+    if not UNATTENDED:
+        return input(prompt)
+    print(prompt + " [waiting for go.txt]", flush=True)
+    wait, go = os.path.join(OUT_ROOT, "waiting.txt"), os.path.join(OUT_ROOT, "go.txt")
+    os.makedirs(OUT_ROOT, exist_ok=True)
+    with open(wait, "w", encoding="utf-8") as f:
+        f.write(prompt)
+    while not os.path.exists(go):
+        ARA_POLL(0.5)
+    ARA_POLL(0.2)
+    with open(go, encoding="utf-8-sig") as f:
+        a = f.read().strip()
+    os.remove(go)
+    try:
+        os.remove(wait)
+    except OSError:
+        pass
+    print("    -> %r" % a, flush=True)
+    return a
+
+
 def plan_dirs():
     return [os.path.join(HERE, "plans"), os.path.normpath(os.path.join(HERE, "..", "tests", "live"))]
 
@@ -384,14 +411,17 @@ def find_plan(arg):
         except Exception:
             title = "(unreadable)"
         print("  %d) %s  %s" % (k, os.path.splitext(os.path.basename(p))[0], title))
-    k = input("Plan number: ").strip()
+    k = ask("Plan number: ").strip()
     return plans[int(k) - 1]
 
 
 def main(argv):
     vars_, ask, dry, arg = {}, False, False, None
     for a in argv:
-        if a == "--ask":
+        if a == "--unattended":
+            global UNATTENDED
+            UNATTENDED = True
+        elif a == "--ask":
             ask = True
         elif a == "--dry-run":
             dry = True
