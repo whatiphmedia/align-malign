@@ -73,6 +73,7 @@ jobs:
           python tests/live/mock_live.py probe4; if ($LASTEXITCODE) { exit 1 }
           python tests/live/mock_live.py 4.2; if ($LASTEXITCODE) { exit 1 }
           python tests/live/mock_live.py 4.3; if ($LASTEXITCODE) { exit 1 }
+          python tests/live/mock_live.py 4.4; if ($LASTEXITCODE) { exit 1 }
           python tests/live/test_rs_graph.py; if ($LASTEXITCODE) { exit 1 }
 
       - name: Package
