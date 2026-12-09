@@ -35,7 +35,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.3.0";
+static const char* kVersion = "0.3.1";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -1203,12 +1203,16 @@ private:
                             linkInfo.setText ("No clips yet: put Auto Malign ARA in the ARA slot of each clip (Clip View > ARA).", dontSendNotification); return; }
         view = d->groupsView (linked ? live.get() : nullptr);
         B = sm::buildGraph (view.model, view.ara, linked ? live.get() : nullptr);
-        String s = String (view.model.toJson()) + "|" + String (LiveSetLink::get().version.load()) + "|" + String ((int) linked);
+        // what the rows show: the model, the clips' status, the resolved leads and the Live routing's structure (not its
+        // solo state or the Remote Script's heartbeat: those arrive many times a second and would rebuild every control)
+        String s = String (view.model.toJson()) + "|" + String ((int) linked);
+        if (linked) for (auto& n : live->nodes) { s << "|" << n.id << ":" << n.name << ":" << n.kind << ":" << n.parent << ":" << n.nc; for (auto& k : n.kids) s << "," << k; }
         for (auto& x : view.status) s << "|" << x;
         for (int x : view.ref) s << "|" << x;
         linkInfo.setText (linked ? "Live link: routing from the Remote Script" : "Live link not connected: routing = a flat list of the ARA tracks", dontSendNotification);
         if (s == sig) return;
-        sig = s;
+        if (auto* mc = ModalComponentManager::getInstance(); mc != nullptr && mc->getNumModalComponents() > 0) return;   // a dropdown is open: later
+        sig = s; ++gen;
         soloProc.setToggleState (view.model.global.processOnSolo, dontSendNotification);
         defLevel.setSelectedId (levelId (view.model.global.defaultLevelMode), dontSendNotification);
         lookahead.setSelectedId (view.model.global.lookahead, dontSendNotification);
@@ -1268,7 +1272,17 @@ private:
     }
     Component* refreshComponentForCell (int row, int col, bool, Component* existing) override
     {
+        // JUCE calls this on every selection change and scroll too: keep the control unless the rows were rebuilt,
+        // otherwise a click on a row would delete the dropdown under the mouse
+        const String cellSig = String (gen) + ":" + String (row) + ":" + String (col);
+        if (existing != nullptr && existing->getProperties()["cell"].toString() == cellSig) return existing;
         delete existing;
+        auto* c = makeCell (row, col);
+        if (c != nullptr) c->getProperties().set ("cell", cellSig);
+        return c;
+    }
+    Component* makeCell (int row, int col)
+    {
         if (row < 0 || row >= (int) rows.size() || col < 2 || col > 7) return nullptr;
         const Row r = rows[(size_t) row];
         if (r.type == Row::Header) return nullptr;
@@ -1351,6 +1365,7 @@ private:
     AmDocumentController::GroupsView view;
     sm::BuiltGraph B;
     String sig;
+    int gen = 0;   // bumped when the rows are rebuilt
 };
 
 class AmEditor final : public AudioProcessorEditor, public AudioProcessorEditorARAExtension, private Timer, private ChangeListener
