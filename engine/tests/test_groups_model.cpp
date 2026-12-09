@@ -186,6 +186,42 @@ int main() {
         check(g.l1Tracks(gs[0]).size() == 2 && g.l1Tracks(gs[1]).size() == 1, "members follow the group ids");
     }
 
+    // 4.4 test hook: edits by name
+    {
+        GroupsModel m; m.clip("src:1", "Lead"); m.clip("src:2", "Dbl L"); m.clip("src:3", "Dbl R"); m.clip("src:4", "Beat");
+        m.node("audio", "Lead", "t0"); m.node("return", "A-Return A", "r0");
+        am::studio::Json ops; am::studio::parseJson(R"({"ops":[
+            {"op":"role","clip":"Lead","role":"Lead"},{"op":"role","clip":"Dbl L","role":"Double"},{"op":"role","clip":"Dbl R","role":"Double"},
+            {"op":"lead","clip":"Dbl R","lead":"Lead"},{"op":"group.rename","from":"Vocal group","to":"Vocals"},{"op":"group.new","name":"Beat"},
+            {"op":"role","clip":"Beat","role":"Beat"},{"op":"clip.group","clip":"Beat","group":"Beat"},{"op":"group.level","group":"Beat","level":"own"},
+            {"op":"node.ref","node":"Return A","ref":"Lead"},{"op":"solo_process","on":true},{"op":"role","clip":"Nope","role":"Lead"},{"op":"lead","clip":"Dbl L","lead":"Beat"}]})", ops);
+        std::string log; bool clips = false;
+        const int f = applyTestOps(m, *ops.get("ops"), log, clips);
+        check(f == 2 && clips, "test ops: 2 expected failures (unknown clip, lead in another group)");
+        check(m.findClip("src:3")->ref == "src:1" && m.findClip("src:2")->ref.empty(), "test ops: picked lead set, auto lead kept");
+        check(m.groups.size() == 2 && m.groups[0].name == "Vocals" && m.groups[1].levelMode == 0 && m.findClip("src:4")->group == m.groups[1].id, "test ops: rename, new group, clip.group, level");
+        check(m.findNode("live:return:A-Return A")->ref == "live:audio:Lead" && m.global.processOnSolo, "test ops: node.ref by plain return name, solo_process");
+    }
+
+    // 4.4 Live round 1 fixes: return-to-return refs, a Lead on its auto-following Double
+    {
+        LiveSet L;
+        L.nodes = { lnode("t0", "Lead", "audio", 0, "main"), lnode("t1", "Dbl", "audio", 1, "main"), lnode("t2", "Dbl2", "audio", 2, "main"),
+                    lnode("r0", "A-Return A", "return", 0, "main", { "t0", "t1", "t2" }), lnode("r1", "B-Return B", "return", 1, "main", { "t0", "t1", "t2" }),
+                    lnode("main", "Main", "main", 0, "", { "t0", "t1", "t2", "r0", "r1" }) };
+        std::vector<AraTrack> ara = { { "k0", "Lead", "Lead", 0 }, { "k1", "Dbl", "Dbl", 65536 }, { "k2", "Dbl2", "Dbl2", 2 * 65536 } };
+        GroupsModel m; syncModel(m, ara, &L);
+        m.findClip("k0")->role = TrackState::Lead; m.findClip("k1")->role = TrackState::Double; m.findClip("k2")->role = TrackState::Double; m.findClip("k2")->ref = "k0";
+        auto B = buildGraph(m, ara, &L);
+        const int nA = B.nodeOf("live:return:A-Return A"), nBr = B.nodeOf("live:return:B-Return B"), nL = B.nodeOf("live:audio:Lead");
+        auto cA = B.refChoices(nA);
+        check(!has(cA, nBr) && has(cA, nL) && !has(B.refChoices(nBr), nA), "a return never offers another return; a track still");
+        auto cl = B.refChoices(B.clipNode[0]);
+        check(!has(cl, B.clipNode[1]) && !has(cl, B.clipNode[2]), "a Lead offers neither its auto Double nor its picked Double (both follow it)");
+        auto cl2 = B.refChoices(B.clipNode[1]);
+        check(has(cl2, B.clipNode[0]), "the auto Double still offers the Lead");
+    }
+
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

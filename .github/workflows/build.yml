@@ -73,6 +73,7 @@ jobs:
           python tests/live/mock_live.py probe4; if ($LASTEXITCODE) { exit 1 }
           python tests/live/mock_live.py 4.2; if ($LASTEXITCODE) { exit 1 }
           python tests/live/mock_live.py 4.3; if ($LASTEXITCODE) { exit 1 }
+          python tests/live/mock_live.py 4.4; if ($LASTEXITCODE) { exit 1 }
           python tests/live/test_rs_graph.py; if ($LASTEXITCODE) { exit 1 }
 
       - name: Package
@@ -130,3 +131,17 @@ jobs:
           gh release create latest AutoMalign-Windows-x64.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "Latest build ($when, $short)" \
             --notes "Built automatically from the newest commit on main ($GITHUB_SHA). Download AutoMalign-Windows-x64.zip below; install steps are in INSTALL.md inside the zip."
+
+      - name: Publish a test pre-release (every PR build from this repo; lets a remote session download it)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="test-pr${{ github.event.pull_request.number }}"
+          sha="${{ github.event.pull_request.head.sha }}"
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag -y || true
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" 2>/dev/null || true
+          gh release create "$tag" AutoMalign-Windows-x64.zip --repo "$GITHUB_REPOSITORY" --target "$sha" --prerelease --latest=false \
+            --title "Test build PR #${{ github.event.pull_request.number }} (${sha:0:7})" \
+            --notes "Built automatically from PR #${{ github.event.pull_request.number }} ($sha). Test build, not a release."

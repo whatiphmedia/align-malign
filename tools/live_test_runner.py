@@ -47,6 +47,8 @@ def documents_dir():
 
 DOCS = documents_dir()
 OUT_ROOT = os.path.join(DOCS, "Auto Malign Tests")
+ARA_DIR = os.path.join(DOCS, "Auto Malign", "ARA")
+ARA_POLL = time.sleep  # 4.4: the plugin's test hook (test-cmd.json -> test-cmd-result.json)
 
 
 class Live(object):
@@ -122,7 +124,7 @@ class Run(object):
     @staticmethod
     def ask_enter(text):
         print("\n>>> MANUAL STEP: %s" % text)
-        r = input("    Press Enter when done (s = skip, q = stop the run): ").strip().lower()
+        r = ask(("MANUAL STEP: %s\n" % text if UNATTENDED else "") + "    Press Enter when done (s = skip, q = stop the run): ").strip().lower()
         if r == "q":
             raise KeyboardInterrupt
         return r != "s"
@@ -142,7 +144,7 @@ class Run(object):
             except Exception:
                 print("\nLive isn't answering on port %d. Check: Live is open, and Settings > Link, Tempo & MIDI >"
                       " Control Surface = AutoMalign (if it is: set None, then AutoMalign)." % PORT)
-                if input("Enter = try again, q = quit: ").strip().lower() == "q":
+                if ask("Enter = try again, q = quit: ").strip().lower() == "q":
                     raise SystemExit(1)
 
     def step(self, i, s):
@@ -162,12 +164,45 @@ class Run(object):
             self.do_input(s)
         elif "cmd" in s:
             self.do_cmd(i, s)
+        elif "ara" in s:
+            self.do_ara(i, s)
         elif "collect" in s:
             self.do_collect(s)
         elif "snapshot" in s:
             self.do_snapshot(s)
         else:
             self.note("step %d: unknown step %s" % (i, json.dumps(s)[:80]), err=True)
+
+    def do_ara(self, i, s):
+        """4.4: groups-UI edits by name through the plugin's test hook (polled once a second by the Main-track ARA instance)."""
+        label = s.get("label", "ara ops")
+        if self.dry:
+            self.note("ara: %s (dry run)" % label)
+            return
+        cmd, res = os.path.join(ARA_DIR, "test-cmd.json"), os.path.join(ARA_DIR, "test-cmd-result.json")
+        rid = int(time.time() * 1000) % 1000000000 + i
+        try:
+            if os.path.exists(res):
+                os.remove(res)
+            with open(cmd, "w", encoding="utf-8") as f:
+                json.dump({"id": rid, "ops": self.sub(s["ara"])}, f)
+        except Exception as e:
+            self.note("ara: %s -> cannot write %s: %s" % (label, cmd, e), err=True)
+            return
+        end = time.time() + float(s.get("timeout", 20))
+        while time.time() < end:
+            try:
+                with open(res, encoding="utf-8") as f:
+                    r = json.load(f)
+                if r.get("id") == rid:
+                    bad = int(r.get("fails", 0))
+                    self.note("ara: %s -> %s\n      %s" % (label, "ok" if not bad else "%d FAILED" % bad,
+                                                         r.get("log", "").strip().replace("\n", "\n      ")), err=bool(bad))
+                    return
+            except Exception:
+                pass
+            ARA_POLL(0.25)
+        self.note("ara: %s -> no answer from the plugin in %ss (Auto Malign ARA 0.3.2+ on Main, window not needed)" % (label, s.get("timeout", 20)), err=True)
 
     def do_input(self, s):
         key = s["input"]
@@ -184,7 +219,7 @@ class Run(object):
             if ok_old:
                 print("    (Enter = %s)" % old)
             while True:
-                val = input("    %s: " % key).strip().strip('"').strip("'") or (old if ok_old else "")
+                val = ask("    %s: " % key).strip().strip('"').strip("'") or (old if ok_old else "")
                 if s.get("type") != "file" or os.path.isfile(val):
                     break
                 print("    file not found: %s (drag the file into this window)" % val)
@@ -202,7 +237,7 @@ class Run(object):
         cmd, args = s["cmd"], self.sub(s.get("args", {}))
         desc = s.get("label") or "%s %s" % (cmd, json.dumps(args, separators=(",", ":"))[:90])
         if s.get("confirm") and not self.dry:
-            if input("\n>>> %s [y/N]: " % s["confirm"]).strip().lower() != "y":
+            if ask("\n>>> %s [y/N]: " % s["confirm"]).strip().lower() != "y":
                 raise SystemExit("Stopped: not confirmed.")
         if self.dry:
             self.note("cmd %s" % desc)
@@ -322,6 +357,33 @@ class Run(object):
                 pass
 
 
+UNATTENDED = False
+
+
+def ask(prompt=""):
+    """input(), or with --unattended: the answer comes from <Auto Malign Tests>/go.txt (its text; empty = Enter).
+    The pending question is in waiting.txt, so a remote driver (Claude) can answer without typing into the console."""
+    if not UNATTENDED:
+        return input(prompt)
+    print(prompt + " [waiting for go.txt]", flush=True)
+    wait, go = os.path.join(OUT_ROOT, "waiting.txt"), os.path.join(OUT_ROOT, "go.txt")
+    os.makedirs(OUT_ROOT, exist_ok=True)
+    with open(wait, "w", encoding="utf-8") as f:
+        f.write(prompt)
+    while not os.path.exists(go):
+        ARA_POLL(0.5)
+    ARA_POLL(0.2)
+    with open(go, encoding="utf-8-sig") as f:
+        a = f.read().strip()
+    os.remove(go)
+    try:
+        os.remove(wait)
+    except OSError:
+        pass
+    print("    -> %r" % a, flush=True)
+    return a
+
+
 def plan_dirs():
     return [os.path.join(HERE, "plans"), os.path.normpath(os.path.join(HERE, "..", "tests", "live"))]
 
@@ -349,14 +411,17 @@ def find_plan(arg):
         except Exception:
             title = "(unreadable)"
         print("  %d) %s  %s" % (k, os.path.splitext(os.path.basename(p))[0], title))
-    k = input("Plan number: ").strip()
+    k = ask("Plan number: ").strip()
     return plans[int(k) - 1]
 
 
 def main(argv):
     vars_, ask, dry, arg = {}, False, False, None
     for a in argv:
-        if a == "--ask":
+        if a == "--unattended":
+            global UNATTENDED
+            UNATTENDED = True
+        elif a == "--ask":
             ask = True
         elif a == "--dry-run":
             dry = True

@@ -129,6 +129,45 @@ struct GroupsModel {
     }
 };
 
+// ---------------------------------------------------------------- test hook (4.4): UI edits by name, for unattended Live tests
+// ops = [{"op": "role", "clip": "Dbl L", "role": "Double"}, ...]. Ops: role, lead (clip, lead: name or "" = auto),
+// clip.group (clip, group: name or "" = none), group.new (name), group.rename (from, to), group.delete (name),
+// group.level (group, level: balance|own|off), node.ref (node, ref: name or ""), node.repair (node, on), solo_process (on).
+// Returns the number of failed ops; `log` gets one line per op. `clips` = an L1 setting changed (re-render).
+inline int applyTestOps(GroupsModel& m, const am::studio::Json& ops, std::string& log, bool& clips) {
+    using am::studio::Json; int fails = 0; clips = false;
+    auto clipBy = [&](const std::string& n) -> ClipCfg* { for (auto& c : m.clips) if (c.name == n) return &c; return nullptr; };
+    auto groupBy = [&](const std::string& n) -> GroupCfg* { for (auto& g : m.groups) if (g.name == n) return &g; return nullptr; };
+    auto nodeBy = [&](const std::string& n) -> NodeCfg* { for (auto& x : m.nodes) if (x.name == n || x.name.substr(x.name.find('-') + 1) == n) return &x; return nullptr; };
+    auto level = [](const std::string& s) { return s == "own" ? 0 : s == "off" ? -1 : 1; };
+    for (auto& o : ops.a) {
+        const std::string op = o.str("op"); std::string err;
+        if (op == "role") {
+            int r = -1; for (int i = 0; i < 6; ++i) if (o.str("role") == roleName(i) || (i == 0 && o.str("role") == "Harmony")) r = i;
+            auto* c = clipBy(o.str("clip"));
+            if (!c) err = "no clip"; else if (r < 0) err = "no role"; else { c->role = r; if (r != (int)am::studio::TrackState::Double) c->ref.clear(); clips = true; }
+        } else if (op == "lead") {
+            auto* c = clipBy(o.str("clip")); auto* l = o.str("lead").empty() ? nullptr : clipBy(o.str("lead"));
+            if (!c) err = "no clip"; else if (!o.str("lead").empty() && !l) err = "no lead clip"; else if (l && l->group != c->group) err = "lead not in the same group";
+            else { c->ref = l ? l->key : ""; clips = true; }
+        } else if (op == "clip.group") {
+            auto* c = clipBy(o.str("clip")); auto* g = o.str("group").empty() ? nullptr : groupBy(o.str("group"));
+            if (!c) err = "no clip"; else if (!o.str("group").empty() && !g) err = "no group"; else { m.setClipGroup(c->key, g ? g->id : -1); clips = true; }
+        } else if (op == "group.new") { if (groupBy(o.str("name"))) err = "exists"; else { m.addGroup(o.str("name")); clips = true; }
+        } else if (op == "group.rename") { auto* g = groupBy(o.str("from")); if (!g) err = "no group"; else { g->name = o.str("to"); clips = true; }
+        } else if (op == "group.delete") { auto* g = groupBy(o.str("name")); if (!g) err = "no group"; else { m.removeGroup(g->id); clips = true; }
+        } else if (op == "group.level") { auto* g = groupBy(o.str("group")); if (!g) err = "no group"; else { g->levelMode = level(o.str("level")); clips = true; }
+        } else if (op == "node.ref") {
+            auto* n = nodeBy(o.str("node")); auto* r = o.str("ref").empty() ? nullptr : nodeBy(o.str("ref"));
+            if (!n) err = "no node"; else if (!o.str("ref").empty() && !r) err = "no ref node"; else n->ref = r ? r->key : "";
+        } else if (op == "node.repair") { auto* n = nodeBy(o.str("node")); if (!n) err = "no node"; else n->repair = o.num("on", 1) > 0.5;
+        } else if (op == "solo_process") { m.global.processOnSolo = o.num("on", 0) > 0.5;
+        } else err = "unknown op";
+        log += op + (err.empty() ? ": ok\n" : ": FAIL " + err + "\n"); fails += !err.empty();
+    }
+    return fails;
+}
+
 // ---------------------------------------------------------------- the graph from the imported routing
 struct AraTrack { std::string key, name, rawName; int order = 0; };   // session track i (an ARA region sequence)
 
@@ -146,18 +185,26 @@ struct BuiltGraph {
     std::vector<std::string> keyOf;   // per node id: the model key ("grp:<id>" for L1 groups)
     std::vector<GraphRow> l1, l2;     // UI rows: clip groups, then the Live routing (Main at the top)
     std::vector<int> clipNode;        // per ARA track: its L1 node
+    std::vector<char> autoFollower;   // per node: a Double whose lead is "auto" (4.4: it may follow any Lead of its group)
+    std::vector<char> lead;           // per node: an L1 clip with the Lead role
     bool linked = false;
     int nodeOf(const std::string& key) const { for (size_t i = 0; i < keyOf.size(); ++i) if (keyOf[i] == key) return (int)i; return -1; }
     // true if `b` sits under `a` in the routing (a bus and its own members): loop-free, but redundant as a reference
     bool under(int a, int b) const { for (int x = b, guard = 0; x >= 0 && guard < 64; x = g[x].parent, ++guard) if (g[x].parent == a) return true; return false; }
     // the nodes a node may use as its reference: same level, loop-safe, not its own members; L1: clips of the same group.
     // A return may use a track that sends to it (e.g. a reverb return aligned to the lead vocal).
+    bool isReturn(int i) const { return i >= 0 && (size_t)i < keyOf.size() && keyOf[(size_t)i].rfind("live:return:", 0) == 0; }
+    static bool flag(const std::vector<char>& v, int i) { return i >= 0 && (size_t)i < v.size() && v[(size_t)i]; }
     std::vector<int> refChoices(int node) const {
         std::vector<int> v; if (node < 0 || node >= (int)g.size()) return v; const auto& n = g[node];
         for (auto& o : g.nodes()) {
             if (o.id == node || o.level != n.level) continue;
             if (n.level == am::studio::NodeLevel::L1 && (n.track < 0 || o.track < 0 || o.parent != n.parent)) continue;
             if (n.level == am::studio::NodeLevel::L2 && o.level != am::studio::NodeLevel::L2) continue;
+            // 4.4: a return can't use another return: return-to-return sends aren't in the imported routing, so a loop can't be ruled out
+            if (n.level == am::studio::NodeLevel::L2 && isReturn(node) && isReturn(o.id)) continue;
+            // 4.4: a Lead can't use a Double with an auto lead in its group (the auto lead may resolve back to it)
+            if (n.level == am::studio::NodeLevel::L1 && flag(lead, node) && flag(autoFollower, o.id)) continue;
             if (g.canReference(node, o.id) && !under(node, o.id)) v.push_back(o.id);
         }
         return v;
@@ -200,6 +247,11 @@ inline BuiltGraph buildGraph(const GroupsModel& m, const std::vector<AraTrack>& 
         const auto* c = m.findClip(ara[i].key);
         B.clipNode[i] = add(NodeLevel::L1, ara[i].name, -1, (int)i, ara[i].key); if (c) g.at(B.clipNode[i]).set.correct = c->correct;
         B.l1.push_back({ B.clipNode[i], 1, ara[i].key, "clip", -1, (int)i });
+    }
+    B.lead.assign(g.size(), 0); B.autoFollower.assign(g.size(), 0);
+    for (size_t i = 0; i < ara.size(); ++i) if (const auto* c = m.findClip(ara[i].key); c && B.clipNode[i] >= 0) {
+        B.lead[(size_t)B.clipNode[i]] = c->role == (int)am::studio::TrackState::Lead;
+        B.autoFollower[(size_t)B.clipNode[i]] = c->role == (int)am::studio::TrackState::Double && c->ref.empty();
     }
     for (size_t i = 0; i < ara.size(); ++i) if (auto* c = m.findClip(ara[i].key); c && c->role == TrackState::Double && !c->ref.empty()) {
         const int r = B.nodeOf(c->ref); if (r >= 0 && g[r].parent == g[B.clipNode[i]].parent) g.setRef(B.clipNode[i], r);
