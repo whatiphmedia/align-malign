@@ -35,7 +35,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.3.3";
+static const char* kVersion = "0.3.4";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -639,7 +639,12 @@ private:
         const auto text = f.loadFileAsString().toStdString(); f.deleteFile();
         st::Json j; std::string log; int fails = 0; bool clips = false;
         if (! st::parseJson (text, j) || ! j.get ("ops")) { log = "bad test-cmd.json\n"; fails = 1; }
-        else editGroups ([&] (sm::GroupsModel& m) { fails = sm::applyTestOps (m, *j.get ("ops"), log, clips); }, true);
+        else
+        {
+            // 4.4: only clip-level ops re-render (Process on solo / node settings don't change the L1 audio)
+            bool l1 = false; for (auto& o : j.get ("ops")->a) { const auto op = o.str ("op"); l1 |= ! (op == "solo_process" || op == "node.ref" || op == "node.repair"); }
+            editGroups ([&] (sm::GroupsModel& m) { fails = sm::applyTestOps (m, *j.get ("ops"), log, clips); }, l1);
+        }
         AM_LOG (Info) << "test hook: " << (int) j.num ("id", 0) << ", " << fails << " failed";
         logDir().getChildFile ("test-cmd-result.json").replaceWithText ("{\"id\":" + String ((int) j.num ("id", 0)) + ",\"fails\":" + String (fails)
                                                                          + ",\"log\":\"" + String (st::jsonEscape (log)) + "\"}");
