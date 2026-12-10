@@ -10,6 +10,16 @@
 #include <sstream>
 using namespace am::studio;
 
+// listening report: side/mid (dB) per octave 63 Hz..1 kHz = stereo spacing; energy-weighted L/R coherence over 63 Hz..16 kHz = focus
+static std::string widthStr(const Stereo& x, int sr, double* icc = nullptr) {
+    const int N = 8192; std::vector<double> m(5, 0), s(5, 0); double ci = 0, cw = 0;
+    twotrack::detail::frames(x, N, [&](long, long, std::vector<am::cplx>& a, std::vector<am::cplx>& b) { am::cplx c = 0; double A = 0, B = 0;
+        for (int k = 1; k < N / 2; ++k) { const double f = (double)k * sr / N; if (f < 63) continue; c += a[(size_t)k] * std::conj(b[(size_t)k]); A += std::norm(a[(size_t)k]); B += std::norm(b[(size_t)k]);
+            if (f < 2016) { const int o = (int)std::log2(f / 63); m[(size_t)o] += std::norm(a[(size_t)k] + b[(size_t)k]); s[(size_t)o] += std::norm(a[(size_t)k] - b[(size_t)k]); } }
+        if (A * B > 0) { ci += (A + B) * std::abs(c) / std::sqrt(A * B); cw += A + B; } });
+    char buf[96]; std::snprintf(buf, sizeof buf, "%5.1f %5.1f %5.1f %5.1f %5.1f", 10 * std::log10(s[0] / m[0] + 1e-12), 10 * std::log10(s[1] / m[1] + 1e-12), 10 * std::log10(s[2] / m[2] + 1e-12), 10 * std::log10(s[3] / m[3] + 1e-12), 10 * std::log10(s[4] / m[4] + 1e-12));
+    if (icc) *icc = cw ? ci / cw : 0; return buf;
+}
 static double e(const Stereo& x) { return x.energy(); }
 static Stereo sub(const Stereo& a, const Stereo& b) { Stereo d = a; for (size_t i = 0; i < d.size(); ++i) { d.L[i] -= b.L[i]; d.R[i] -= b.R[i]; } return d; }
 static double db(double a, double b) { return 10 * std::log10((a + 1e-30) / (b + 1e-30)); }
@@ -44,11 +54,14 @@ int main(int argc, char** argv) {
             std::printf("  %-14s %6.2f -> %6.2f / %6.2f | ", nm[i].c_str(), twotrack::detail::wholeMonoLossDb(x[i]), twotrack::detail::wholeMonoLossDb(off[i]), twotrack::detail::wholeMonoLossDb(y));
             if (r) std::printf("%+6.2f / %+6.2f | ", db(sumE(off[i], *r), sumE(x[i], *r)), db(sumE(y, *r), sumE(x[i], *r))); else std::printf("     -  /     -  | ");
             std::printf("%6.1f | %6.1f, %6.1f  (frames %d, max theta %.0f, max repair %.0f deg)\n", db(e(ch), e(off[i])), db(e(d), e(off[i])), db(e(d), e(ch)), st.framesActive, st.maxAbsThetaDeg, st.maxAbsRepairDeg);
+            if (twotrack::detail::wholeMonoLossDb(x[i]) < -0.3) std::printf("      side/mid 63 125 250 500 1k: in %s | offline %s | RT %s\n", widthStr(x[i], sr).c_str(), widthStr(off[i], sr).c_str(), widthStr(y, sr).c_str());
         }
         RtLevelReport lr; const Stereo mainRt = rtLevelMatch(unproc, mixRt, sr, La, 2.0, GateSettings{}, &lr);
         std::printf("  mix: mono loss %.2f -> offline %.2f / RT %.2f; Main level offline %+.2f dB, RT mean %+.2f (%+.2f..%+.2f); RT-offline residual %.1f dB  [%.1f s]\n",
             twotrack::detail::wholeMonoLossDb(unproc), twotrack::detail::wholeMonoLossDb(mainOff), twotrack::detail::wholeMonoLossDb(mainRt), mr.levelDb, lr.meanDb, lr.minDb, lr.maxDb,
             db(e(sub(mainRt, mainOff)), e(mainOff)), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        double io = 0, ir = 0, iu = 0; const std::string wu = widthStr(unproc, sr, &iu), wo = widthStr(mainOff, sr, &io), wr = widthStr(mainRt, sr, &ir);
+        std::printf("  mix side/mid 63 125 250 500 1k: in %s | offline %s | RT %s;  L/R coherence %.3f / %.3f / %.3f\n", wu.c_str(), wo.c_str(), wr.c_str(), iu, io, ir);
     }
     return 0;
 }

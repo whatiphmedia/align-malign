@@ -33,7 +33,8 @@ struct RtSettings {
     int alignN = 8192;             // alignment analysis frame (the static engine uses 16384)
     int payFrames = 0;             // 0 = the whole window, else the newest n active frames
     double payFromDb = 0.1, payFullDb = 0.5;   // a band rotates only as far as it pays: from this sum gain (window), fully at the second
-    int repairFrames = 9;          // repair statistics: frames (~420 ms + the frame; offline lets go over 400 ms)
+    int repairFrames = 5;          // repair statistics: frames (~230 ms + the frame); 4.5b: 5 + attack/release beats 9 without
+    double attackMs = 20, releaseMs = 400;   // per band attack/release on the correction (as offline), recomputed over the last 2 s each hop (bounded); 0 = off
     double engageFromDb = -1.5, engageFullDb = -3;   // repair engages from this fixable loss, fully at the second (stateless hysteresis)
     bool align = true, repair = true, creative = false;
     GateSettings gate;
@@ -86,7 +87,7 @@ public:
         prof_ = s.profile; prof_.maxGdMs = std::min(prof_.maxGdMs, 0.5 * La_ * 1000.0 / sr);
         // repair
         const int N = s.mono.N; grid_ = twotrack::detail::monoBands(N, sr, s.mono.bandsPerOct); Bn_ = grid_.hz.size(); rwin_ = hann(N);
-        RS_ = 16; rC_.assign((size_t)RS_ * Bn_, cplx(0, 0)); rP_.assign((size_t)RS_ * Bn_, 0.0); rTag_.assign((size_t)RS_, INT64_MIN); prevRaw_.assign(Bn_, 0.0);
+        Ns_ = std::max(1, (int)std::lround(2.0 * sr / H_)); rawHist_.assign((size_t)Ns_ * Bn_, 0.0); segN_ = 0; RS_ = 32; rC_.assign((size_t)RS_ * Bn_, cplx(0, 0)); rP_.assign((size_t)RS_ * Bn_, 0.0); rTag_.assign((size_t)RS_, INT64_MIN); prevRaw_.assign(Bn_, 0.0);
         // FIR bin maps
         bk_.assign((size_t)NF_ / 2 + 1, 0); bw_.assign((size_t)NF_ / 2 + 1, 1.0);
         for (int f = 0; f <= NF_ / 2; ++f) { const double hz = (double)f * sr / NF_; int k = 0; while (k + 1 < (int)Bn_ && grid_.hz[(size_t)k + 1] < hz) ++k;
@@ -151,7 +152,14 @@ private:
         for (int64_t f = lastFrame_ + 1; f <= fN; ++f) analyse(f);
         lastFrame_ = std::max(lastFrame_, fN); ++stats.segments;
         if (hasRef_) estimateAlign();
-        if (s_.repair) estimateRepair(std::min(j + 3 + s_.repairFrames / 2, fN));
+        if (s_.repair) estimateRepair(std::min(j + 3 + s_.repairFrames / 2, fN), s_.repairFrames, prevRaw_);
+        if (s_.repair && s_.releaseMs > 0) {   // attack/release over the last Ns segments' raw targets, from 0 (bounded, bit-exact on locate)
+            const size_t slot = (size_t)(segN_ % Ns_) * Bn_; for (size_t k = 0; k < Bn_; ++k) rawHist_[slot + k] = c_[k]; ++segN_;
+            const double aA = std::exp(-H_ / (sr_ * s_.attackMs / 1000)), aR = std::exp(-H_ / (sr_ * s_.releaseMs / 1000)); std::vector<double> cur(Bn_, 0.0);
+            for (int64_t i = std::max<int64_t>(0, segN_ - Ns_); i < segN_; ++i) { const size_t sl = (size_t)(i % Ns_) * Bn_;
+                for (size_t k = 0; k < Bn_; ++k) { double t = rawHist_[sl + k]; while (t - cur[k] > M_PI) t -= 2 * M_PI; while (t - cur[k] < -M_PI) t += 2 * M_PI;
+                    const double a = std::abs(t) > std::abs(cur[k]) ? aA : aR; cur[k] = a * cur[k] + (1 - a) * t; } }
+            c_ = cur; }
         buildKernels();
         convolveSegment(j);
     }
@@ -179,9 +187,9 @@ private:
         }
         for (float v : theta_) stats.maxAbsThetaDeg = std::max(stats.maxAbsThetaDeg, std::abs((double)v) * 180 / M_PI);
     }
-    void estimateRepair(int64_t end) {
+    void estimateRepair(int64_t end, int nF, std::vector<double>& prevRaw) {
         const auto& m = s_.mono; std::vector<cplx> C(Bn_, 0.0); std::vector<double> P(Bn_, 0.0);
-        for (int64_t f = end - s_.repairFrames + 1; f <= end; ++f) { const size_t slot = (size_t)(f & (RS_ - 1)); if (rTag_[slot] != f) continue;
+        for (int64_t f = end - nF + 1; f <= end; ++f) { const size_t slot = (size_t)(f & (RS_ - 1)); if (rTag_[slot] != f) continue;
             for (size_t k = 0; k < Bn_; ++k) { C[k] += rC_[slot * Bn_ + k]; P[k] += rP_[slot * Bn_ + k]; } }
         std::vector<double> raw(Bn_, 0.0);
         for (size_t k = 0; k < Bn_; ++k) {
@@ -194,11 +202,11 @@ private:
             double t = a * (d - std::clamp(d, -lim, lim));
             if (std::abs(d) > 0.75 * M_PI) {   // near +-180: turn the way the previous segment's target turned (no side flips)
                 const double d2 = d > 0 ? d - 2 * M_PI : d + 2 * M_PI, t2 = a * (d2 - std::clamp(d2, -lim, lim));
-                if (std::abs(t2 - prevRaw_[k]) < std::abs(t - prevRaw_[k])) t = t2;
+                if (std::abs(t2 - prevRaw[k]) < std::abs(t - prevRaw[k])) t = t2;
             }
             raw[k] = t; stats.maxAbsRepairDeg = std::max(stats.maxAbsRepairDeg, std::abs(t) * 180 / M_PI);
         }
-        prevRaw_ = std::move(raw); c_ = prevRaw_;
+        prevRaw = std::move(raw); c_ = prevRaw;
     }
     void buildKernels() {
         bool id = true; for (float v : theta_) id &= std::abs(v) < 1e-6f; for (double v : c_) id &= std::abs(v) < 1e-6;
@@ -242,7 +250,7 @@ private:
     RtSettings s_; am::Profile prof_;
     rt::Ring xL_, xR_, rM_, yL_, yR_; std::vector<uint8_t> flag_, rflag_;
     am::CrossSpectra cs_; std::vector<double> win_, rwin_, aN_, aR_; std::vector<cplx> aC_;
-    twotrack::detail::BandGrid grid_; size_t Bn_ = 0; std::vector<cplx> rC_; std::vector<double> rP_, prevRaw_, c_; std::vector<int64_t> rTag_;
+    twotrack::detail::BandGrid grid_; size_t Bn_ = 0; std::vector<cplx> rC_; std::vector<double> rP_, prevRaw_, c_, rawHist_; int Ns_ = 1; int64_t segN_ = 0; std::vector<int64_t> rTag_;
     std::vector<float> theta_; std::vector<int> bk_; std::vector<double> bw_;
     std::vector<cplx> HL_, HR_, pHL_, pHR_;
 };
