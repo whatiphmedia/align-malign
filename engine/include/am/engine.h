@@ -255,16 +255,22 @@ inline std::vector<std::vector<float>> solve(const CrossSpectra& cs, int anchor,
         if (t == anchor) return;
         std::vector<double> cost(S, 0.0), next(S), dq(S);
         std::vector<uint16_t> from((size_t)K * S, 0);
+        const int w = 2 * reach + 1, E = S + 2 * reach; std::vector<double> ext((size_t)E); std::vector<int> pre((size_t)E), suf((size_t)E);
         for (int n = 1; n < S; ++n) cost[n] = 1e30;                       // starts at 0 below the band
         for (int k = 1; k < K; ++k) {
             const double tw = taperWeight(p, k * cs.binHz);
             const double wT = tw * (1.0 - hold[k]) * wt[t][k];
             const double w0 = tw <= 0 ? 1e6 : (1.0 - tw) * 4.0 + hold[k] * 4.0 * (0.25 + wt[t][k]);
             const double c = std::cos(tgt[t][k]), sn = std::sin(tgt[t][k]);
-            // min over the reachable window (prev state within +-reach, circular)
+            // min over the reachable window (prev state within +-reach, circular), the first (leftmost) on ties: van Herk /
+            // Gil-Werman block minima over the window-extended costs, O(S) instead of O(S * reach); same result as a scan (4.6)
+            for (int i = 0; i < E; ++i) ext[(size_t)i] = cost[(size_t)(((i - reach) % S + S) % S)];
+            for (int i = 0; i < E; ++i) pre[(size_t)i] = (i % w == 0 || ext[(size_t)i] < ext[(size_t)pre[(size_t)i - 1]]) ? i : pre[(size_t)i - 1];
+            for (int i = E - 1; i >= 0; --i) suf[(size_t)i] = (i % w == w - 1 || i == E - 1 || ext[(size_t)i] <= ext[(size_t)suf[(size_t)i + 1]]) ? i : suf[(size_t)i + 1];
             for (int n = 0; n < S; ++n) {
-                double best = 1e300; int arg = n;
-                for (int d = -reach; d <= reach; ++d) { const int m = (n + d + S) % S; if (cost[m] < best) { best = cost[m]; arg = m; } }
+                const int a = n, b = n + w - 1, l = suf[(size_t)a], r = pre[(size_t)b];
+                const int ai = (a % w == 0 || ext[(size_t)l] <= ext[(size_t)r]) ? (a % w == 0 ? r : l) : r;
+                const double best = ext[(size_t)ai]; const int arg = ((ai - reach) % S + S) % S;
                 const double e = wT * (1.0 - (cosS[n] * c + sinS[n] * sn)) + w0 * (1.0 - cosS[n]);
                 next[n] = best + e; from[(size_t)k * S + n] = (uint16_t)arg;
             }

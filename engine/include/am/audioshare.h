@@ -32,6 +32,10 @@ public:
         return true;
     }
 
+    // 4.6: the valid range for readers (any thread)
+    int64_t end() const { return end_.load(std::memory_order_acquire); }
+    int64_t begin() const { const int64_t e = end(); return std::max(start_.load(std::memory_order_relaxed), e - (int64_t)kSize + 4096); }
+
 private:
     std::vector<float> L_, R_;
     std::atomic<int64_t> start_{ INT64_MAX }, end_{ INT64_MIN / 2 };

@@ -36,7 +36,7 @@ jobs:
         run: cmake -B build -S . -A x64 -DALIGNMALIGN_BUILD_TESTS=ON
 
       - name: Build
-        run: cmake --build build --config Release --parallel --target am_engine_test am_convolver_test am_latency_test am_groups_test am_solver_test am_phantom_test am_studio_test am_twotrack_test am_graph_test am_rt_test am_liveset_test am_groups_model_test am_ara_test amsession twotrack graphcheck rtcheck AlignMalign_VST3 AlignMalign_Standalone AutoMalignStudio
+        run: cmake --build build --config Release --parallel --target am_engine_test am_convolver_test am_latency_test am_groups_test am_solver_test am_phantom_test am_studio_test am_twotrack_test am_graph_test am_rt_test am_liveset_test am_groups_model_test am_ara_test amsession twotrack graphcheck rtcheck sweepcheck AlignMalign_VST3 AlignMalign_Standalone AutoMalignStudio
 
       - name: Build the ARA probe (phase 1; allowed to fail without blocking the release)
         id: araprobe
