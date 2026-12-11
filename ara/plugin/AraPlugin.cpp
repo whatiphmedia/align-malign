@@ -23,6 +23,8 @@
 #include "am/ara/groups.h"
 #include <future>
 #include "am/studio/studio.h"
+#include "am/studio/rt.h"
+#include "am/audioshare.h"
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -35,7 +37,7 @@ using namespace juce;
 namespace st = am::studio;
 namespace sm = am::ara;
 
-static const char* kVersion = "0.3.4";
+static const char* kVersion = "0.4.0";
 static constexpr int kDebounceMs = 300;
 
 static File baseDir()  { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Auto Malign"); }
@@ -249,6 +251,26 @@ private:
     SpinLock lock;
     Ptr cur;
     std::atomic<double> last { -1.0e9 };
+};
+
+//==============================================================================
+// 4.6: the L2 engine's analysis workers. One pool per process, alive while any L2 device exists (threads: half the cores,
+// 1..4). Each RtNode is analysed by one thread at a time; a late worker never changes the sound (render() catches up).
+class RtPool
+{
+public:
+    static RtPool& get() { static RtPool p; return p; }
+    st::RtWorkerPool* retain()
+    {
+        const std::lock_guard<std::mutex> g (m);
+        if (refs++ == 0) pool = std::make_unique<st::RtWorkerPool> (jlimit (1, 4, SystemStats::getNumCpus() / 2));
+        return pool.get();
+    }
+    void release() { std::unique_ptr<st::RtWorkerPool> dead; { const std::lock_guard<std::mutex> g (m); if (--refs == 0) dead = std::move (pool); } }
+private:
+    std::mutex m;
+    int refs = 0;
+    std::unique_ptr<st::RtWorkerPool> pool;
 };
 
 //==============================================================================
@@ -527,6 +549,7 @@ public:
         if (added) queueEdit ([this] { writeGroupsFiles(); }, false);
         return v;
     }
+    sm::GroupsModel modelCopy() { std::lock_guard<std::mutex> g (statusLock); return model; }   // 4.6: the L2 devices read their settings
     // An edit of the model. clips = roles / leads / groups / Correct of L1 changed: re-apply them and re-render.
     void editGroups (std::function<void (sm::GroupsModel&)> fn, bool clips)
     {
@@ -675,7 +698,7 @@ private:
             }
             t << "  correct " << (c->correct ? 1 : 0) << choices (B, r.node) << "\n";
         }
-        t << "\nLive routing (L2 / L3, engine: Part B)" << (B.linked ? "" : " - Live link not connected: flat list") << "\n";
+        t << "\nLive routing (L2 / L3; L2 engine live since 0.4.0, L3 in 4.7)" << (B.linked ? "" : " - Live link not connected: flat list") << "\n";
         for (auto& r : B.l2)
         {
             auto* n = m.findNode (r.key);
@@ -1074,8 +1097,16 @@ public:
         addParameter (linkParam = new AudioParameterFloat (ParameterID { "linkid", 1 }, "Link ID", NormalisableRange<float> (0.f, 1.f), 0.f));
         linkId = Random::getSystemRandom().nextInt (Range<int> (1, 99999));
         LiveSetLink::get().retain();
+        myRing = am::AudioShare::get().publish (linkId);   // 4.6: the input by true song position, for the nodes that use this one as reference
+        engineTimer.startTimerHz (4);
     }
-    ~AmProcessor() override { setFx (false); LiveSetLink::get().release(); }
+    ~AmProcessor() override
+    {
+        engineTimer.stopTimer(); l2.reset();
+        if (poolHeld) RtPool::get().release();
+        am::AudioShare::get().withdraw (linkId);
+        setFx (false); LiveSetLink::get().release();
+    }
     int getLinkId() const { return linkId; }
 
     bool isAra() const { return isPlaybackRenderer() || isEditorRenderer() || isEditorView(); }
@@ -1094,6 +1125,10 @@ public:
     {
         gHostRate = (int) std::lround (sr);
         prepareToPlayForARA (sr, block, getMainBusNumOutputChannels(), getProcessingPrecision());
+        // 4.6: (re)build the L2 engine for this rate and block size; processing is not running here
+        hostRate = (int) std::lround (sr); maxBlock = jmax (1, block); scratch.setSize (2, maxBlock);
+        L2Cfg c = cfg; if (! cfg.on && ! isAra()) c = wanted(); c.block = maxBlock; c.G = budgetFor (c);
+        build (c); setLatencySamples (c.on ? c.La : 0);
     }
     void releaseResources() override { releaseResourcesForARA(); }
     bool isBusesLayoutSupported (const BusesLayout& l) const override
@@ -1108,8 +1143,12 @@ public:
         // a plain instance (the track device, or the Main track): the input passes through, plus the session FX if enabled
         // publish the Link ID (a duplicated track copies the old value, so it is re-asserted)
         if (const float want = (float) linkId / 100000.f; std::abs (linkParam->get() - want) > 1.0e-7f) linkParam->setValueNotifyingHost (want);
+        if (l2 != nullptr) processL2 (buffer);   // 4.6: the L2 node (a track / bus / return device)
         if (fxOn.load()) playFx (buffer);
     }
+
+    // ------------------------------------------------------------ 4.6: the L2 engine, message thread
+    String engineStatus() const { return status; }
     using AudioProcessor::processBlock;
 
     double getTailLengthSeconds() const override { double t = 0; return getTailLengthSecondsForARA (t) ? t : 0.0; }
@@ -1133,6 +1172,148 @@ public:
     AudioProcessorEditor* createEditor() override;
 
 private:
+    // What this device should do, from the Live link and the groups model (the Groups tab): L2 on any track / bus /
+    // return device, off on Main (the L3 node: 4.7) and in ARA mode. Reference = the node picked in the Groups tab (Correct
+    // on), read from that node's Auto Malign device. Changes of rate, block, lookahead, budget, reference on/off or L/R
+    // repair rebuild the engine (processing suspended for that moment; Live re-compensates a new latency).
+    struct L2Cfg
+    {
+        bool on = false, hasRef = false, repair = true;
+        int La = 2048, G = 1024, block = 512, refId = 0, lupSelf = 0, lupRef = 0;
+        String node, ref, note;
+        bool structural (const L2Cfg& o) const { return on != o.on || La != o.La || G != o.G || block != o.block || hasRef != o.hasRef || repair != o.repair; }
+    };
+    static int budgetFor (const L2Cfg& c) { return jlimit (1024, 2048, c.block + jmax (0, c.lupRef - c.lupSelf) + 512); }   // the reference's lag (1 block + L_up difference) + 512 of worker time
+    L2Cfg wanted()
+    {
+        L2Cfg c; c.block = maxBlock;
+        if (isAra()) return c;
+        const auto live = LiveSetLink::get().copy(); const bool linked = live != nullptr && LiveSetLink::get().alive();
+        const sm::LiveNode* where = nullptr; const sm::LiveInst* me = linked ? live->inst (linkId, &where) : nullptr;
+        sm::GroupsModel m; if (auto* d = registry().first()) m = d->modelCopy();
+        c.La = jlimit (256, 16384, m.global.lookahead);
+        if ((where != nullptr && where->kind == "main") || trackName.equalsIgnoreCase ("Main") || trackName.equalsIgnoreCase ("Master"))
+        { c.note = "Main track: the L3 node comes in 4.7 (no L2 processing here)"; return c; }
+        c.on = true;
+        if (me == nullptr) { c.note = linked ? "not in the Live link yet: L/R repair only" : "Live link not connected: L/R repair only, no reference"; c.G = budgetFor (c); return c; }
+        c.node = where->name; c.lupSelf = me->lup;
+        const auto* nc = m.findNode (sm::GroupsModel::nodeKey (where->kind, where->name));
+        c.repair = nc == nullptr || nc->repair;
+        if (nc != nullptr && nc->correct && ! nc->ref.empty())
+        {
+            for (auto& n : live->nodes)
+                if (sm::GroupsModel::nodeKey (n.kind, n.name) == nc->ref)
+                {
+                    c.ref = n.name;
+                    if (n.inst.empty()) c.note = "reference '" + c.ref + "' has no Auto Malign device: alignment off";
+                    else { c.hasRef = true; c.refId = n.inst.front().id; c.lupRef = n.inst.front().lup; }
+                }
+            if (c.ref.isEmpty()) c.note = "reference not in the Live set: alignment off";
+        }
+        else if (nc != nullptr && ! nc->correct) c.note = "Correct is off: L/R repair only";
+        c.G = budgetFor (c);
+        if (c.hasRef && c.block + jmax (0, c.lupRef - c.lupSelf) + 256 > c.G)
+            c.note = "the reference arrives " + String (c.block + c.lupRef - c.lupSelf) + " samples late: more than the engine can wait for (parts are aligned to silence)";
+        if (c.La < c.block) c.note << (c.note.isEmpty() ? "" : "; ") << "lookahead " << c.La << " is below the host block " << c.block << ": raise it";
+        return c;
+    }
+    void build (const L2Cfg& c)   // processing must not be running
+    {
+        l2.reset(); cfg = c;
+        if (! c.on || hostRate <= 0) return;
+        if (! poolHeld) { pool = RtPool::get().retain(); poolHeld = true; }
+        st::RtSettings s; s.lookahead = c.La; s.budget = c.G; s.repair = c.repair; s.align = c.hasRef;
+        auto r = std::make_unique<st::RtStream>(); r->prepare (hostRate, s, c.hasRef, c.block, pool); l2 = std::move (r);
+        refIdA = c.refId; lupSelfA = c.lupSelf; refRingNext.reset(); refSeen = -1;
+        AM_LOG (Info) << "L2 engine on '" << trackName << "': lookahead " << c.La << ", budget " << c.G << ", block " << c.block << ", L/R repair " << (c.repair ? "on" : "off")
+                      << (c.hasRef ? ", reference '" + c.ref + "' (AM#" + String (c.refId) + ")" : String (", no reference"));
+    }
+    void updateEngine()   // message thread, 4 Hz
+    {
+        L2Cfg c = wanted();
+        if (hostRate > 0 && c.structural (cfg))
+        {
+            suspendProcessing (true); build (c); suspendProcessing (false);
+            setLatencySamples (c.on ? c.La : 0);
+        }
+        else { const String n = c.note; c.G = cfg.G; cfg = c; cfg.note = n; refIdA = c.refId; lupSelfA = c.lupSelf; }
+        // the reference's ring (looked up here, handed to the audio thread through a try-lock)
+        if (cfg.hasRef) { auto r = am::AudioShare::get().find (cfg.refId); const SpinLock::ScopedLockType g (refLock); if (r != refRingNext) { refRingNext = std::move (r); ++refVersion; } }
+        String t;
+        if (! cfg.on) t << "L2 engine: off" << (cfg.note.isNotEmpty() ? " (" + cfg.note + ")" : String());
+        else
+        {
+            t << "L2 engine: " << (cfg.node.isNotEmpty() ? "node '" + cfg.node + "' (L_up " + String (cfg.lupSelf) + ")" : String ("node unknown"))
+              << ", reference " << (cfg.hasRef ? "'" + cfg.ref + "' (AM#" + String (cfg.refId) + ", L_up " + String (cfg.lupRef) + ")" : String ("none"))
+              << ", L/R repair " << (cfg.repair ? "on" : "off") << "\n  lookahead " << cfg.La << " samples (" << String (cfg.La * 1000.0 / jmax (1, hostRate), 1) << " ms, reported to Live)"
+              << ", worker budget " << cfg.G << ", FIR " << (l2 ? l2->node()->taps() : 0) << " taps";
+            if (l2) { const auto* nd = l2->node(); const int a = nd->late.load(), b = nd->refLate.load();   // the log gets the counters when they change (at most every 2 s)
+                      if ((a != loggedLate || b != loggedRefLate) && Time::getMillisecondCounter() - loggedAt > 2000) { loggedLate = a; loggedRefLate = b; loggedAt = Time::getMillisecondCounter();
+                          AM_LOG (Info) << "L2 '" << trackName << "': segments analysed by the audio thread " << a << ", with a silent reference " << b << ", locates/loops " << l2->jumps; } }
+            if (l2) { const auto* nd = l2->node(); t << "\n  segments the audio thread analysed itself: " << nd->late.load() << ", completed with a silent reference: " << nd->refLate.load()
+                                                   << ", locates/loops: " << l2->jumps << (refGaveUp ? "  (offline render: the reference did not arrive, see the log)" : ""); }
+            if (cfg.note.isNotEmpty()) t << "\n  note: " << cfg.note;
+        }
+        status = t;
+    }
+    struct RingRef final : st::RtRefSource
+    {
+        const am::SharedRing* r = nullptr;
+        int64_t begin() const override { return r->begin(); }
+        int64_t end() const override { return r->end(); }
+        void read (int64_t pos, int n, float* L, float* R) const override { r->read (pos, n, L, R); }
+    };
+    void processL2 (AudioBuffer<float>& buffer)   // audio thread
+    {
+        const int n = buffer.getNumSamples(), ch = buffer.getNumChannels(); if (ch == 0 || n == 0) return;
+        if (scratch.getNumSamples() < n) return;   // a block larger than announced: pass through (never seen in Live)
+        float* L = buffer.getWritePointer (0); float* R = ch > 1 ? buffer.getWritePointer (1) : scratch.getWritePointer (0);
+        if (ch == 1) FloatVectorOperations::copy (R, L, n);
+        bool playing = false; int64 T = 0;
+        if (auto* ph = getPlayHead()) if (const auto pos = ph->getPosition()) { playing = pos->getIsPlaying(); T = pos->getTimeInSamples().orFallback (0); }
+        const int64 p = playing ? T - lupSelfA.load() : freePos;   // true song position (P2); stopped: free running, no reference
+        freePos = p + n;
+        if (playing && myRing != nullptr && p >= 0) myRing->write (L, R, n, p);   // first: a sibling may be waiting for it
+        // the reference
+        if (const int v = refVersion.load(); v != refSeen) { const SpinLock::ScopedTryLockType g (refLock); if (g.isLocked()) { refRing = refRingNext; refSeen = v; } }
+        const st::RtRefSource* src = nullptr;
+        if (playing && l2->node()->hasRef() && refRing != nullptr) { refSrc.r = refRing.get(); src = &refSrc; }
+        if (src != nullptr && isNonRealtime())
+        {
+            if (! refGaveUp)   // offline render: wait for the reference's device to write what this block needs (export = realtime, P4)
+                if (const int64 need = l2->refNeeded (p, n); need != INT64_MIN && refRing->end() < need)
+                {
+                    const auto t0 = Time::getMillisecondCounter();
+                    while (refRing->end() < need && Time::getMillisecondCounter() - t0 < 2000) Thread::sleep (1);
+                    if (refRing->end() < need) { refGaveUp = true; AM_LOG (Warn) << "offline render: the reference of '" << trackName << "' did not arrive within 2 s; aligning to silence from here"; }
+                }
+        }
+        else if (! isNonRealtime()) refGaveUp = false;
+        // solo with Process on solo OFF: this node passes through (same latency)
+        bool dry = false;
+        { auto& link = LiveSetLink::get();
+          if (const int v = link.version.load(); v != liveSeen) { LiveSetLink::Ptr q; if (link.tryGet (q)) { live.swap (q); liveSeen = v; } }
+          if (link.alive() && live != nullptr && live->anySolo && ! gProcessOnSolo.load()) { const sm::LiveNode* w = nullptr; if (live->inst (linkId, &w) != nullptr && w->es) dry = true; } }
+        l2->process (p, L, R, L, R, n, src, dry);
+        if (ch == 1) for (int i = 0; i < n; ++i) L[i] = 0.5f * (L[i] + R[i]);
+    }
+    class EngineTimer final : public Timer { public: explicit EngineTimer (AmProcessor& p) : owner (p) {} void timerCallback() override { owner.updateEngine(); } private: AmProcessor& owner; };
+
+    std::unique_ptr<st::RtStream> l2;   // replaced only while processing is suspended (or in prepareToPlay)
+    L2Cfg cfg;
+    String status;
+    int hostRate = 0, maxBlock = 512;
+    AudioBuffer<float> scratch;
+    st::RtWorkerPool* pool = nullptr; bool poolHeld = false;
+    std::shared_ptr<am::SharedRing> myRing, refRing, refRingNext;
+    SpinLock refLock; std::atomic<int> refVersion { 0 }; int refSeen = -1;
+    std::atomic<int> refIdA { 0 }, lupSelfA { 0 };
+    RingRef refSrc;
+    int64 freePos = 0;
+    std::atomic<bool> refGaveUp { false };
+    int loggedLate = -1, loggedRefLate = -1; uint32 loggedAt = 0;
+    EngineTimer engineTimer { *this };
+
     void setFx (bool on) { if (fxOn.exchange (on) != on) gFxPlayers += on ? 1 : -1; }
     void playFx (AudioBuffer<float>& buffer)
     {
@@ -1172,7 +1353,7 @@ private:
 //==============================================================================
 // Debug view: session status, the track table, and the live log.
 //==============================================================================
-// 4.3: the groups UI. Clip groups (L1, ARA) on top, the Live routing (L2 / L3, engine: Part B) below. Every edit goes into
+// 4.3: the groups UI. Clip groups (L1, ARA) on top, the Live routing (L2 / L3; L2 engine since 4.6) below. Every edit goes into
 // the document controller's groups model (archive v2); the rows are rebuilt from the model on the next tick.
 class GroupsPanel final : public Component, private TableListBoxModel, private Timer
 {
@@ -1193,7 +1374,7 @@ public:
         groupName.setTextToShowWhenEmpty ("group name", Colours::grey);
         for (auto* c : std::initializer_list<Component*> { &soloProc, &defLevelLabel, &defLevel, &lookLabel, &lookahead, &latency, &groupName, &newGroup, &renameGroup, &deleteGroup, &linkInfo, &table }) addAndMakeVisible (*c);
         defLevelLabel.setText ("Default level", dontSendNotification); lookLabel.setText ("Lookahead", dontSendNotification);
-        latency.setText ("Reported latency: 0 samples (engine: Part B)", dontSendNotification);
+        latency.setText ("Reported latency: the lookahead, on every track / bus / return device (L2)", dontSendNotification);
         table.setModel (this); table.setRowHeight (24); table.setColour (ListBox::backgroundColourId, Colour (0xff15171a));
         auto& h = table.getHeader();
         const char* cols[] = { "Node", "Role", "Group", "Reference", "Correct", "L/R", "Level", "Status", "Note" };
@@ -1264,11 +1445,11 @@ private:
             else { x.type = Row::Clip; x.name = r.ara >= 0 ? String (view.ara[(size_t) r.ara].name) : "?"; x.status = r.ara >= 0 && (size_t) r.ara < view.status.size() ? view.status[(size_t) r.ara] : String ("learning"); }
             rows.push_back (x);
         }
-        rows.push_back ({ Row::Header, 0, "", "", -1, -1, -1, 0, "Live routing: L2 tracks / buses / returns, L3 Main  (shown and saved; engine: Part B)" });
+        rows.push_back ({ Row::Header, 0, "", "", -1, -1, -1, 0, "Live routing: L2 tracks / buses / returns (processed by their Auto Malign device), L3 Main (4.7)" });
         for (auto& r : B.l2)
         {
             Row x; x.type = Row::Node; x.depth = r.depth; x.key = r.key; x.kind = r.kind; x.node = r.node; x.ara = r.ara; x.nc = r.nc;
-            x.name = r.node >= 0 ? String (B.g[r.node].name) + "  [" + String (r.kind) + "]" : String(); x.status = "engine: Part B"; x.note = r.note;
+            x.name = r.node >= 0 ? String (B.g[r.node].name) + "  [" + String (r.kind) + "]" : String(); x.status = String (r.kind) == "main" ? "L3: 4.7" : "L2 device"; x.note = r.note;
             if (r.nc) x.note = "WARNING: not compensated by Live" + (x.note.isEmpty() ? String() : "; " + x.note);
             rows.push_back (x);
         }
@@ -1465,7 +1646,7 @@ private:
     {
         auto* d = registry().first();
         const String where = proc.isAra() ? "This window: a clip (ARA). It feeds the session.\n"
-                                          : "This window: a track device (pass-through; it does not learn or process clips). Clips join the session through Clip View > ARA.\n";
+                                          : "This window: a track device (the L2 node of this track / bus / return; clips join the session through Clip View > ARA).\n" + proc.engineStatus() + "\n";
         const String s = where + liveReport (d != nullptr ? d->reportDoc() : nullptr, proc.isAra() ? 0 : proc.getLinkId()) + "\n" + (d != nullptr ? d->statusText()
                                                : String ("No clips yet. In Live 13 (Arrangement): select an audio clip, open Clip View, and choose Auto Malign ARA in its ARA slot. Do this for every clip that should be in the session."));
         if (s != shownStatus) { shownStatus = s; table.setText (s, false); }

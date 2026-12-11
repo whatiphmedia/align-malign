@@ -1,5 +1,6 @@
 // Auto Malign Studio: offline DSP helpers (STFT, FFT convolution, filters, resampling). Framework free.
 #pragma once
+#include <mutex>
 #include "../fft.h"
 #include "audio.h"
 #include <algorithm>
@@ -11,7 +12,8 @@
 
 namespace am::studio {
 
-inline const FFT& fftOf(int n) {   // cached plans (offline, single owner thread)
+inline const FFT& fftOf(int n) {   // cached plans; thread safe (4.6: RtNode workers), not for the audio thread
+    static std::mutex m; std::lock_guard<std::mutex> g(m);
     static std::map<int, std::unique_ptr<FFT>> plans;
     auto& p = plans[n];
     if (!p) p = std::make_unique<FFT>(n);

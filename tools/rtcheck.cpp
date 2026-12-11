@@ -5,6 +5,7 @@
 // Usage: rtcheck <folder of WAVs> [lookaheads, default 512,2048,8192] [window s, default 0.5]
 #include "am/studio/rt.h"
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <sstream>
@@ -39,7 +40,10 @@ int main(int argc, char** argv) {
     auto refOf = [&](size_t i) -> const Stereo* { return ((int)i == lead || nm[i].find("beat") != std::string::npos) ? nullptr : &x[(size_t)lead]; };
 
     // offline graph result
-    RtSettings base; if (win > 0) base.windowS = win; std::vector<Stereo> off(x.size()); Stereo unproc(n), mixOff(n);
+    RtSettings base; if (win > 0) base.windowS = win;
+    if (const char* v = std::getenv("AM_BUDGET")) base.budget = std::atoi(v);   // 4.6 tuning: worker budget G, FIR cap, partition
+    if (const char* v = std::getenv("AM_TAPS")) base.maxTaps = std::atoi(v);
+    if (const char* v = std::getenv("AM_PART")) base.part = std::atoi(v); std::vector<Stereo> off(x.size()); Stereo unproc(n), mixOff(n);
     auto t0 = std::chrono::steady_clock::now();
     for (size_t i = 0; i < x.size(); ++i) { off[i] = offlineNode(x[i], refOf(i), sr, base); unproc.add(x[i]); mixOff.add(off[i]); }
     MainOptions mo; MainReport mr; const Stereo mainOff = processMain(mixOff, Stereo(), unproc, sr, mo, false, &mr);
